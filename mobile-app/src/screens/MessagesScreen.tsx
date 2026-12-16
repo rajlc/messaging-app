@@ -1,9 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
     StyleSheet,
     View,
     Text,
-    FlatList,
+    SectionList,
     Image,
     TouchableOpacity,
     StatusBar,
@@ -11,12 +11,14 @@ import {
     RefreshControl,
     Alert,
     Modal,
-    ScrollView
+    ScrollView,
+    Animated,
+    PanResponder,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { Colors, Spacing, Radius } from '../theme/theme';
-import { Edit2, MessageCircle, Filter, ChevronDown, ChevronUp, X } from 'lucide-react-native';
+import { Edit2, MessageCircle, Filter, ChevronDown, ChevronUp, X, ShoppingBag, AlertTriangle, HelpCircle, CheckCircle2, Check } from 'lucide-react-native';
 import { supabase } from '../api/supabase';
 import { format } from 'date-fns';
 import { API_URL } from '../api/config';
@@ -33,11 +35,14 @@ interface Conversation {
     page_id?: string;
     customer_id?: string;
     has_phone_number?: boolean;
+    unread_count?: number;
     orders?: {
         order_number: string;
         order_status: string;
         created_at: string;
     }[];
+    aiTriage?: any;
+    aiTriageStatus?: 'order_confirmed' | 'urgent_issue' | 'item_inquiry' | 'resolved' | 'normal' | null;
 }
 
 const hasPhoneNumber = (text: string) => {
@@ -46,7 +51,58 @@ const hasPhoneNumber = (text: string) => {
     return phoneRegex.test(text);
 };
 
-const ConversationItem = ({ item, navigation }: { item: Conversation, navigation: any }) => {
+const ConversationItem = ({
+    item,
+    navigation,
+    onMarkAsRead,
+}: {
+    item: Conversation;
+    navigation: any;
+    onMarkAsRead: (conv: Conversation) => void;
+}) => {
+    const isUnread = (item.unread_count || 0) > 0;
+    const translateX = useRef(new Animated.Value(0)).current;
+
+    const panResponder = useRef(
+        PanResponder.create({
+            onMoveShouldSetPanResponder: (_, gesture) =>
+                gesture.dx > 12 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.6,
+            onPanResponderMove: (_, gesture) => {
+                if (gesture.dx > 0) {
+                    translateX.setValue(Math.min(gesture.dx, 140));
+                }
+            },
+            onPanResponderRelease: (_, gesture) => {
+                if (gesture.dx > 85) {
+                    Animated.timing(translateX, {
+                        toValue: 130,
+                        duration: 140,
+                        useNativeDriver: true,
+                    }).start(() => {
+                        onMarkAsRead(item);
+                        Animated.spring(translateX, {
+                            toValue: 0,
+                            useNativeDriver: true,
+                            bounciness: 6,
+                        }).start();
+                    });
+                } else {
+                    Animated.spring(translateX, {
+                        toValue: 0,
+                        useNativeDriver: true,
+                        bounciness: 6,
+                    }).start();
+                }
+            },
+            onPanResponderTerminate: () => {
+                Animated.spring(translateX, {
+                    toValue: 0,
+                    useNativeDriver: true,
+                }).start();
+            },
+        })
+    ).current;
+
     const formattedTime = item.last_message_at
         ? format(new Date(item.last_message_at), 'p')
         : '';
@@ -71,89 +127,133 @@ const ConversationItem = ({ item, navigation }: { item: Conversation, navigation
     };
 
     return (
-        <TouchableOpacity style={styles.messageItem} onPress={() => {
-            // @ts-ignore
-            navigation.navigate('ChatDetail', {
-                conversationId: item.id,
-                customerId: item.customer_id,
-                customerName: item.customer_name,
-                customerProfilePic: item.customer_profile_pic,
-                platform: item.platform,
-                pageName: item.page_name
-            });
-        }}>
-            <View style={styles.avatarContainer}>
-                <Image source={{ uri: avatarUrl }} style={styles.avatar} />
-                <View style={[
-                    styles.platformBadge,
-                    {
-                        backgroundColor:
-                            item.platform === 'facebook_marketplace' ? '#00A400' :
-                            item.platform === 'facebook' ? '#1877F2' : '#E4405F'
-                    }
-                ]}>
-                    <Text style={styles.platformText}>
-                        {item.platform === 'facebook_marketplace' ? 'M' : item.platform[0].toUpperCase()}
-                    </Text>
-                </View>
+        <View style={styles.swipeContainer}>
+            {/* Left-to-right swipe action background */}
+            <View style={styles.swipeRightAction}>
+                <CheckCircle2 size={18} color="#FFFFFF" />
+                <Text style={styles.swipeActionText}>Mark as Read</Text>
             </View>
-            <View style={styles.messageContent}>
-                <View style={styles.messageHeader}>
-                    <View style={styles.nameAndBadge}>
-                        <Text style={styles.userName} numberOfLines={1}>{item.customer_name}</Text>
-                        {containsPhone && (
-                            <View style={styles.phoneBadge}>
-                                <Text style={styles.phoneBadgeText}>N</Text>
-                            </View>
-                        )}
-                    </View>
-                    <Text style={styles.timeText}>{formattedTime}</Text>
-                </View>
 
-                {/* Line 2: Page Name Pill Badge + Order Badge */}
-                <View style={styles.badgesRow}>
-                    {item.page_name ? (
-                        <View style={styles.pageBadge}>
-                            <Text style={styles.pageBadgeText} numberOfLines={1}>
-                                {cleanPageName(item.page_name)}
-                            </Text>
-                        </View>
-                    ) : null}
-                    {item.orders && item.orders.length > 0 && (
+            <Animated.View
+                style={{ transform: [{ translateX }] }}
+                {...panResponder.panHandlers}
+            >
+                <TouchableOpacity
+                    activeOpacity={0.85}
+                    style={[
+                        styles.messageItem,
+                        isUnread ? styles.unreadItemHighlight : styles.doneItemHighlight,
+                    ]}
+                    onPress={() => {
+                        // @ts-ignore
+                        navigation.navigate('ChatDetail', {
+                            conversationId: item.id,
+                            customerId: item.customer_id,
+                            customerName: item.customer_name,
+                            customerProfilePic: item.customer_profile_pic,
+                            platform: item.platform,
+                            pageName: item.page_name,
+                            initialTriage: item.aiTriage,
+                            aiTriageStatus: item.aiTriageStatus
+                        });
+                    }}
+                >
+                    <View style={styles.avatarContainer}>
+                        <Image source={{ uri: avatarUrl }} style={styles.avatar} />
                         <View style={[
-                            styles.statusBadge,
+                            styles.platformBadge,
                             {
                                 backgroundColor:
-                                    item.orders[0].order_status === 'New Order' ? '#FEF9C3' :
-                                        item.orders[0].order_status === 'Shipped' ? '#DBEAFE' :
-                                            item.orders[0].order_status === 'Delivered' ? '#DCFCE7' :
-                                                item.orders[0].order_status === 'Returned' ? '#FEE2E2' : '#F3F4F6'
+                                    item.platform === 'facebook_marketplace' ? '#00A400' :
+                                    item.platform === 'facebook' ? '#1877F2' : '#E4405F'
                             }
                         ]}>
-                            <Text style={[
-                                styles.statusBadgeText,
-                                {
-                                    color:
-                                        item.orders[0].order_status === 'New Order' ? '#854D0E' :
-                                            item.orders[0].order_status === 'Shipped' ? '#1E40AF' :
-                                                item.orders[0].order_status === 'Delivered' ? '#166534' :
-                                                    item.orders[0].order_status === 'Returned' ? '#991B1B' : '#374151'
-                                }
-                            ]}>
-                                #{item.orders[0].order_number}{item.orders.length > 1 ? ` +${item.orders.length - 1}` : ''}
+                            <Text style={styles.platformText}>
+                                {item.platform === 'facebook_marketplace' ? 'M' : item.platform[0].toUpperCase()}
                             </Text>
                         </View>
-                    )}
-                </View>
+                    </View>
+                    <View style={styles.messageContent}>
+                        <View style={styles.messageHeader}>
+                            <View style={styles.nameAndBadge}>
+                                <Text style={[styles.userName, isUnread && styles.unreadUserName]} numberOfLines={1}>{item.customer_name}</Text>
+                                {containsPhone && (
+                                    <View style={styles.phoneBadge}>
+                                        <Text style={styles.phoneBadgeText}>N</Text>
+                                    </View>
+                                )}
+                                {/* AI Chat Intelligence Badges */}
+                                {item.aiTriageStatus === 'urgent_issue' && (
+                                    <View style={[styles.aiTriageBadge, { backgroundColor: '#E11D48' }]}>
+                                        <AlertTriangle size={9} color="#FFFFFF" />
+                                    </View>
+                                )}
+                                {item.aiTriageStatus === 'order_confirmed' && (
+                                    <View style={[styles.aiTriageBadge, { backgroundColor: '#059669' }]}>
+                                        <ShoppingBag size={9} color="#FFFFFF" />
+                                    </View>
+                                )}
+                                {item.aiTriageStatus === 'item_inquiry' && (
+                                    <View style={[styles.aiTriageBadge, { backgroundColor: '#D97706' }]}>
+                                        <HelpCircle size={9} color="#FFFFFF" />
+                                    </View>
+                                )}
+                                {item.aiTriageStatus === 'resolved' && (
+                                    <View style={[styles.aiTriageBadge, { backgroundColor: '#64748B' }]}>
+                                        <CheckCircle2 size={9} color="#FFFFFF" />
+                                    </View>
+                                )}
+                            </View>
+                            <Text style={[styles.timeText, isUnread && styles.unreadTimeText]}>{formattedTime}</Text>
+                        </View>
 
-                {/* Line 3: Last Message Preview */}
-                <View style={styles.messageSubHeader}>
-                    <Text style={styles.lastMessage} numberOfLines={1}>
-                        {item.last_message || 'No messages yet'}
-                    </Text>
-                </View>
-            </View>
-        </TouchableOpacity>
+                        {/* Line 2: Page Name Pill Badge + Order Badge */}
+                        <View style={styles.badgesRow}>
+                            {item.page_name ? (
+                                <View style={styles.pageBadge}>
+                                    <Text style={styles.pageBadgeText} numberOfLines={1}>
+                                        {cleanPageName(item.page_name)}
+                                    </Text>
+                                </View>
+                            ) : null}
+                            {item.orders && item.orders.length > 0 && (
+                                <View style={[
+                                    styles.statusBadge,
+                                    {
+                                        backgroundColor:
+                                            item.orders[0].order_status === 'New Order' ? '#FEF9C3' :
+                                                item.orders[0].order_status === 'Shipped' ? '#DBEAFE' :
+                                                    item.orders[0].order_status === 'Delivered' ? '#DCFCE7' :
+                                                        item.orders[0].order_status === 'Returned' ? '#FEE2E2' : '#F3F4F6'
+                                    }
+                                ]}>
+                                    <Text style={[
+                                        styles.statusBadgeText,
+                                        {
+                                            color:
+                                                item.orders[0].order_status === 'New Order' ? '#854D0E' :
+                                                    item.orders[0].order_status === 'Shipped' ? '#1E40AF' :
+                                                        item.orders[0].order_status === 'Delivered' ? '#166534' :
+                                                            item.orders[0].order_status === 'Returned' ? '#991B1B' : '#374151'
+                                        }
+                                    ]}>
+                                        #{item.orders[0].order_number}{item.orders.length > 1 ? ` +${item.orders.length - 1}` : ''}
+                                    </Text>
+                                </View>
+                            )}
+                        </View>
+
+                        {/* Line 3: Last Message Preview + Group indicator dot */}
+                        <View style={styles.messageSubHeader}>
+                            <Text style={[styles.lastMessage, isUnread && styles.unreadLastMessage]} numberOfLines={1}>
+                                {item.last_message || 'No messages yet'}
+                            </Text>
+                            <View style={isUnread ? styles.unreadDot : styles.doneDot} />
+                        </View>
+                    </View>
+                </TouchableOpacity>
+            </Animated.View>
+        </View>
     );
 };
 
@@ -236,6 +336,25 @@ export default function MessagesScreen({ navigation }: any) {
                 const conversationIds = data.map(c => c.id);
                 const customerIds = data.map(c => c.customer_id).filter(Boolean);
 
+                // Fetch active AI triage states from settings table
+                const triageMap = new Map<string, any>();
+                try {
+                    const { data: triageSettings } = await supabase
+                        .from('settings')
+                        .select('key, value')
+                        .like('key', 'conv_triage_%');
+                    if (triageSettings) {
+                        for (const item of triageSettings) {
+                            const convId = item.key.replace('conv_triage_', '');
+                            try {
+                                triageMap.set(convId, JSON.parse(item.value));
+                            } catch (e) {}
+                        }
+                    }
+                } catch (e) {
+                    console.log('Error fetching triage settings:', e);
+                }
+
                 const { data: ordersData, error: ordersError } = await supabase
                     .from('orders')
                     .select('conversation_id, customer_id, order_number, order_status, created_at')
@@ -249,11 +368,14 @@ export default function MessagesScreen({ navigation }: any) {
                     ) : [];
 
                     const resolvedPageName = conv.page_name || pagesMap[conv.page_id] || (conv.platform === 'facebook_marketplace' ? 'Marketplace Profile' : 'Facebook Page');
+                    const triage = triageMap.get(conv.id) || null;
 
                     return {
                         ...conv,
                         page_name: resolvedPageName,
-                        orders: convOrders
+                        orders: convOrders,
+                        aiTriage: triage,
+                        aiTriageStatus: triage?.status || null
                     };
                 });
 
@@ -322,8 +444,30 @@ export default function MessagesScreen({ navigation }: any) {
         fetchConversations(true);
     }, []);
 
-    const messagesCount = conversations.filter(c => c.platform !== 'facebook_marketplace').length;
-    const marketplaceCount = conversations.filter(c => c.platform === 'facebook_marketplace').length;
+    const handleMarkAsRead = useCallback(async (conv: Conversation) => {
+        if (!conv.id) return;
+        setConversations(prev =>
+            prev.map(c => (c.id === conv.id ? { ...c, unread_count: 0 } : c))
+        );
+        try {
+            await supabase
+                .from('conversations')
+                .update({ unread_count: 0 })
+                .eq('id', conv.id);
+
+            if (token) {
+                fetch(`${API_URL}/api/conversations/${conv.id}/read`, {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${token}` }
+                }).catch(() => {});
+            }
+        } catch (err) {
+            console.error('Failed to mark conversation as read:', err);
+        }
+    }, [token]);
+
+    const messagesCount = conversations.filter(c => c.platform !== 'facebook_marketplace' && (c.unread_count || 0) > 0).length;
+    const marketplaceCount = conversations.filter(c => c.platform === 'facebook_marketplace' && (c.unread_count || 0) > 0).length;
 
     const filteredConversations = conversations.filter(conv => {
         if (activeTab === 'Messages') {
@@ -340,6 +484,24 @@ export default function MessagesScreen({ navigation }: any) {
 
         return matchesStatus && matchesPlatform;
     });
+
+    const unreadConversations = filteredConversations.filter(c => (c.unread_count || 0) > 0);
+    const doneConversations = filteredConversations.filter(c => (c.unread_count || 0) === 0);
+
+    const sections = [
+        {
+            key: 'unread',
+            title: 'Unread',
+            count: unreadConversations.length,
+            data: unreadConversations,
+        },
+        {
+            key: 'done',
+            title: 'Done',
+            count: undefined,
+            data: doneConversations,
+        },
+    ];
 
     const FilterModal = ({
         visible,
@@ -498,10 +660,57 @@ export default function MessagesScreen({ navigation }: any) {
                     <ActivityIndicator size="large" color={Colors.primary} />
                 </View>
             ) : (
-                <FlatList
-                    data={filteredConversations}
+                <SectionList
+                    sections={sections}
                     keyExtractor={(item) => item.id}
-                    renderItem={({ item }) => <ConversationItem item={item} navigation={navigation} />}
+                    stickySectionHeadersEnabled={true}
+                    renderItem={({ item }) => (
+                        <ConversationItem
+                            item={item}
+                            navigation={navigation}
+                            onMarkAsRead={handleMarkAsRead}
+                        />
+                    )}
+                    renderSectionHeader={({ section }) => {
+                        const isUnreadSection = section.key === 'unread';
+                        return (
+                            <View>
+                                <View
+                                    style={[
+                                        styles.sectionHeader,
+                                        isUnreadSection ? styles.unreadSectionHeader : styles.doneSectionHeader,
+                                    ]}
+                                >
+                                    <View style={styles.sectionHeaderLeft}>
+                                        <View
+                                            style={[
+                                                styles.sectionDot,
+                                                isUnreadSection ? styles.unreadSectionDot : styles.doneSectionDot,
+                                            ]}
+                                        />
+                                        <Text
+                                            style={[
+                                                styles.sectionHeaderText,
+                                                isUnreadSection ? styles.unreadSectionText : styles.doneSectionText,
+                                            ]}
+                                        >
+                                            {section.title}
+                                        </Text>
+                                    </View>
+                                    {isUnreadSection && (
+                                        <View style={styles.unreadCountBadge}>
+                                            <Text style={styles.unreadCountBadgeText}>{section.count ?? 0}</Text>
+                                        </View>
+                                    )}
+                                </View>
+                                {isUnreadSection && section.data.length === 0 && (
+                                    <View style={styles.emptySectionRow}>
+                                        <Text style={styles.emptySectionText}>All caught up — no unread messages</Text>
+                                    </View>
+                                )}
+                            </View>
+                        );
+                    }}
                     contentContainerStyle={styles.listContent}
                     showsVerticalScrollIndicator={false}
                     refreshControl={
@@ -809,5 +1018,146 @@ const styles = StyleSheet.create({
         fontSize: 9,
         fontWeight: '900',
         lineHeight: 11,
+    },
+    aiTriageBadge: {
+        width: 17,
+        height: 17,
+        borderRadius: 8.5,
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginLeft: 5,
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 1 },
+        shadowOpacity: 0.1,
+        shadowRadius: 1,
+        elevation: 1,
+    },
+    swipeContainer: {
+        position: 'relative',
+        backgroundColor: '#059669',
+        overflow: 'hidden',
+    },
+    swipeRightAction: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        bottom: 0,
+        width: 150,
+        backgroundColor: '#059669',
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingLeft: Spacing.m,
+        gap: 6,
+    },
+    swipeActionText: {
+        color: '#FFFFFF',
+        fontSize: 13,
+        fontWeight: '700',
+    },
+    unreadItemHighlight: {
+        backgroundColor: '#F5F9FF',
+        borderLeftWidth: 4,
+        borderLeftColor: '#2563EB',
+    },
+    doneItemHighlight: {
+        backgroundColor: '#F7FDF9',
+        borderLeftWidth: 4,
+        borderLeftColor: '#10B981',
+    },
+    unreadUserName: {
+        fontWeight: '800',
+        color: '#0F172A',
+    },
+    unreadTimeText: {
+        color: '#2563EB',
+        fontWeight: '700',
+    },
+    unreadLastMessage: {
+        color: '#0F172A',
+        fontWeight: '700',
+    },
+    unreadDot: {
+        width: 9,
+        height: 9,
+        borderRadius: 4.5,
+        backgroundColor: '#2563EB',
+    },
+    doneDot: {
+        width: 7,
+        height: 7,
+        borderRadius: 3.5,
+        backgroundColor: '#10B981',
+        opacity: 0.7,
+    },
+    sectionHeader: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        paddingHorizontal: Spacing.m,
+        paddingVertical: 8,
+        borderBottomWidth: 1,
+        borderTopWidth: 1,
+    },
+    unreadSectionHeader: {
+        backgroundColor: '#EFF6FF',
+        borderColor: '#BFDBFE',
+    },
+    doneSectionHeader: {
+        backgroundColor: '#ECFDF5',
+        borderColor: '#A7F3D0',
+    },
+    sectionHeaderLeft: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+    },
+    sectionDot: {
+        width: 8,
+        height: 8,
+        borderRadius: 4,
+    },
+    unreadSectionDot: {
+        backgroundColor: '#2563EB',
+    },
+    doneSectionDot: {
+        backgroundColor: '#10B981',
+    },
+    sectionHeaderText: {
+        fontSize: 11,
+        fontWeight: '800',
+        textTransform: 'uppercase',
+        letterSpacing: 0.8,
+    },
+    unreadSectionText: {
+        color: '#1D4ED8',
+    },
+    doneSectionText: {
+        color: '#047857',
+    },
+    unreadCountBadge: {
+        backgroundColor: '#2563EB',
+        borderRadius: 999,
+        minWidth: 22,
+        height: 20,
+        paddingHorizontal: 6,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    unreadCountBadgeText: {
+        color: '#FFFFFF',
+        fontSize: 11,
+        fontWeight: '800',
+    },
+    emptySectionRow: {
+        paddingHorizontal: Spacing.m,
+        paddingVertical: 10,
+        backgroundColor: Colors.white,
+        borderBottomWidth: 0.5,
+        borderBottomColor: Colors.border,
+    },
+    emptySectionText: {
+        fontSize: 12,
+        fontStyle: 'italic',
+        color: Colors.textSecondary,
     },
 });

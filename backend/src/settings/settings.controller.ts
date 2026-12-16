@@ -1,23 +1,24 @@
-import { Controller, Get, Post, Delete, Body, Param, UseInterceptors, UploadedFile, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Delete, Body, Param, UseInterceptors, UploadedFile, UseGuards, Request } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { SettingsService } from './settings.service';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../auth/store-user.guard';
 
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), StoreUserGuard)
 @Controller('api/settings')
 export class SettingsController {
     constructor(private readonly settingsService: SettingsService) { }
 
     @Get()
-    async getSettings() {
-        return this.settingsService.getAllSettings();
+    async getSettings(@Request() req) {
+        return this.settingsService.getAllSettings(req.user?.store_id);
     }
 
     @Post()
-    async updateSettings(@Body() body: { [key: string]: string }) {
+    async updateSettings(@Request() req, @Body() body: { [key: string]: string }) {
         const results = {};
         for (const [key, value] of Object.entries(body)) {
-            results[key] = await this.settingsService.setSetting(key, value);
+            results[key] = await this.settingsService.setSetting(key, value, req.user?.store_id);
         }
         return { success: true, results };
     }
@@ -25,15 +26,15 @@ export class SettingsController {
     // ─── Pathao Parcel ────────────────────────────────────────────────────────────
 
     @Get('courier')
-    async getCourierSettings() {
-        const settings = await this.settingsService.getCourierSettings('pathao');
+    async getCourierSettings(@Request() req) {
+        const settings = await this.settingsService.getCourierSettings('pathao', req.user?.store_id);
         return settings || {};
     }
 
     @Post('courier')
-    async saveCourierSettings(@Body() body: any) {
+    async saveCourierSettings(@Request() req, @Body() body: any) {
         try {
-            const result = await this.settingsService.saveCourierSettings({ ...body, provider: 'pathao' });
+            const result = await this.settingsService.saveCourierSettings({ ...body, provider: 'pathao' }, req.user?.store_id);
             return { success: true, data: result };
         } catch (e) {
             return { success: false, error: e.message };
@@ -43,15 +44,15 @@ export class SettingsController {
     // ─── Pick & Drop ──────────────────────────────────────────────────────────────
 
     @Get('courier/pickdrop')
-    async getPickDropSettings() {
-        const settings = await this.settingsService.getCourierSettings('pickdrop');
+    async getPickDropSettings(@Request() req) {
+        const settings = await this.settingsService.getCourierSettings('pickdrop', req.user?.store_id);
         return settings || {};
     }
 
     @Post('courier/pickdrop')
-    async savePickDropSettings(@Body() body: any) {
+    async savePickDropSettings(@Request() req, @Body() body: any) {
         try {
-            const result = await this.settingsService.saveCourierSettings({ ...body, provider: 'pickdrop' });
+            const result = await this.settingsService.saveCourierSettings({ ...body, provider: 'pickdrop' }, req.user?.store_id);
             return { success: true, data: result };
         } catch (e) {
             return { success: false, error: e.message };
@@ -61,15 +62,15 @@ export class SettingsController {
     // ─── Nepal Can Move (NCM) ──────────────────────────────────────────────────────
 
     @Get('courier/ncm')
-    async getNcmSettings() {
-        const settings = await this.settingsService.getCourierSettings('ncm');
+    async getNcmSettings(@Request() req) {
+        const settings = await this.settingsService.getCourierSettings('ncm', req.user?.store_id);
         return settings || {};
     }
 
     @Post('courier/ncm')
-    async saveNcmSettings(@Body() body: any) {
+    async saveNcmSettings(@Request() req, @Body() body: any) {
         try {
-            const result = await this.settingsService.saveCourierSettings({ ...body, provider: 'ncm' });
+            const result = await this.settingsService.saveCourierSettings({ ...body, provider: 'ncm' }, req.user?.store_id);
             return { success: true, data: result };
         } catch (e) {
             return { success: false, error: e.message };

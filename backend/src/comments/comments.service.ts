@@ -34,11 +34,17 @@ export interface CreateCommentDto {
 export class CommentsService {
     private readonly logger = new Logger(CommentsService.name);
 
-    async getAllComments(): Promise<PostComment[]> {
-        const { data, error } = await supabaseService.getSupabaseClient()
+    async getAllComments(storeId?: string): Promise<PostComment[]> {
+        let query = supabaseService.getSupabaseClient()
             .from('post_comments')
             .select('*')
             .order('created_at', { ascending: false });
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data, error } = await query;
 
         if (error) {
             this.logger.error(`Failed to fetch comments: ${error.message}`);
@@ -79,7 +85,8 @@ export class CommentsService {
         return data || [];
     }
 
-    async createComment(dto: CreateCommentDto): Promise<PostComment> {
+    async createComment(dto: CreateCommentDto & { store_id?: string }): Promise<PostComment> {
+        const resolvedStoreId = dto.store_id || await supabaseService.resolveStoreIdByPageId(dto.page_id);
         const { data, error } = await supabaseService.getSupabaseClient()
             .from('post_comments')
             .insert({
@@ -92,6 +99,7 @@ export class CommentsService {
                 platform: dto.platform,
                 page_id: dto.page_id,
                 customer_profile_pic: dto.customer_profile_pic,
+                ...(resolvedStoreId ? { store_id: resolvedStoreId } : {}),
                 created_at: new Date().toISOString(),
                 updated_at: new Date().toISOString()
             })

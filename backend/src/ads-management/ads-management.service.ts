@@ -8,21 +8,29 @@ export class AdsManagementService {
         private readonly ordersService: OrdersService
     ) {}
     // --- Ads Campaigns ---
-    async findAllCampaigns() {
+    async findAllCampaigns(storeId?: string) {
         const supabase = supabaseService.getSupabaseClient();
         
-        // 1. Fetch campaigns
-        const { data: campaigns, error: campaignError } = await supabase
+        // 1. Fetch campaigns (scoped to storeId)
+        let campaignQuery = supabase
             .from('ads_campaigns')
             .select('*')
             .order('name', { ascending: true });
+        if (storeId) {
+            campaignQuery = campaignQuery.eq('store_id', storeId);
+        }
+        const { data: campaigns, error: campaignError } = await campaignQuery;
 
         if (campaignError) throw campaignError;
 
-        // 2. Fetch all spends
-        const { data: spends, error: spendError } = await supabase
+        // 2. Fetch spends (scoped to storeId)
+        let spendQuery = supabase
             .from('ads_spends')
             .select('campaign_id, amount');
+        if (storeId) {
+            spendQuery = spendQuery.eq('store_id', storeId);
+        }
+        const { data: spends, error: spendError } = await spendQuery;
 
         if (spendError) throw spendError;
 
@@ -67,7 +75,7 @@ export class AdsManagementService {
         return [virtualCampaign, ...campaignsWithSpend];
     }
 
-    async createCampaign(data: { name: string; product_names: string[]; status?: string; start_date?: string; end_date?: string }) {
+    async createCampaign(data: { name: string; product_names: string[]; status?: string; start_date?: string; end_date?: string; store_id?: string }) {
         const { data: result, error } = await supabaseService.getSupabaseClient()
             .from('ads_campaigns')
             .insert({
@@ -75,7 +83,8 @@ export class AdsManagementService {
                 product_names: data.product_names || [],
                 status: data.status || 'On',
                 start_date: data.start_date || new Date().toISOString().split('T')[0],
-                end_date: data.end_date || null
+                end_date: data.end_date || null,
+                ...(data.store_id ? { store_id: data.store_id } : {}),
             })
             .select()
             .single();

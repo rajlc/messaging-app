@@ -8,8 +8,12 @@ interface User {
     email: string;
     full_name?: string;
     phone?: string;
-    role: 'admin' | 'editor' | 'user' | 'rider';
+    role: 'superadmin' | 'admin' | 'editor' | 'user' | 'rider';
     status: 'pending' | 'active' | 'deactive';
+    store_id?: string | null;
+    store_code?: string | null;
+    store_name?: string | null;
+    store_status?: string | null;
     platforms?: string[];
     accounts?: string[];
 }

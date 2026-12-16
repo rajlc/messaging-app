@@ -7,24 +7,31 @@ export class SettlementsService {
 
     constructor() {}
 
-    async getRiders() {
-        const { data, error } = await supabaseService.getSupabaseClient()
+    async getRiders(storeId?: string) {
+        let query = supabaseService.getSupabaseClient()
             .from('users')
             .select('id, full_name, email')
             .or('is_delivery_person.eq.true,role.eq.rider');
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data, error } = await query;
         
         if (error) throw error;
         return data;
     }
 
-    async createSettlement(riderId: string, amount: number, date: string, actorName: string) {
+    async createSettlement(riderId: string, amount: number, date: string, actorName: string, storeId?: string) {
         const { data, error } = await supabaseService.getSupabaseClient()
             .from('rider_settlements')
             .insert({
                 rider_id: riderId,
                 amount: amount,
                 settlement_date: date,
-                created_by: actorName
+                created_by: actorName,
+                ...(storeId ? { store_id: storeId } : {}),
             })
             .select();
         
@@ -32,8 +39,8 @@ export class SettlementsService {
         return data[0];
     }
 
-    async getAllSettlements() {
-        const { data, error } = await supabaseService.getSupabaseClient()
+    async getAllSettlements(storeId?: string) {
+        let query = supabaseService.getSupabaseClient()
             .from('rider_settlements')
             .select(`
                 *,
@@ -42,14 +49,20 @@ export class SettlementsService {
                 )
             `)
             .order('settlement_date', { ascending: false });
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data, error } = await query;
         
         if (error) throw error;
         return data;
     }
 
-    async getPendingSummary() {
-        // 1. Get all riders
-        const riders = await this.getRiders();
+    async getPendingSummary(storeId?: string) {
+        // 1. Get all riders for this store
+        const riders = await this.getRiders(storeId);
         
         const summary = await Promise.all(riders.map(async (rider) => {
             const supabase = supabaseService.getSupabaseClient();

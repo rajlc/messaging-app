@@ -1157,6 +1157,17 @@ export default function OrdersScreen({ navigation }: any) {
     // Total qty across all items
     const totalQty = itemsList.reduce((sum: number, i: any) => sum + (parseInt(i.qty) || 0), 0);
 
+    const prepaymentAmt = parseFloat(item.prepayment_amount) || 0;
+    const hasPrepayment = (item.payment_status === 'Prepayment' || prepaymentAmt > 0) && prepaymentAmt > 0;
+    const itemsSubtotal = itemsList.reduce(
+      (sum: number, i: any) => sum + ((parseFloat(i.amount) || 0) * (parseInt(i.qty) || 1)),
+      0
+    );
+    const deliveryCharge = parseFloat(item.delivery_charge) || 0;
+    const orderValue = itemsSubtotal > 0
+      ? (itemsSubtotal + deliveryCharge)
+      : ((parseFloat(item.total_amount) || 0) + prepaymentAmt);
+
     // Logistic badge: hide only for New Order and Cancel/Cancelled
     const hideLogistic =
       item.order_status === 'New Order' ||
@@ -1251,7 +1262,16 @@ export default function OrdersScreen({ navigation }: any) {
               {item.address || 'No address'}
             </Text>
           </View>
-          <Text style={styles.amountText}>NPR {item.total_amount}</Text>
+          <View style={{ alignItems: 'flex-end' }}>
+            {hasPrepayment && (
+              <Text style={styles.prepaymentRow}>
+                <Text style={styles.paidBlueText}>Paid </Text>
+                <Text style={styles.orderValueGreenText}>{orderValue}</Text>
+                <Text style={styles.prepayBlueBoldText}> - {item.prepayment_amount || prepaymentAmt}</Text>
+              </Text>
+            )}
+            <Text style={styles.amountText}>NPR {item.total_amount}</Text>
+          </View>
         </View>
 
         {/* Row 5: Actions */}
@@ -2523,6 +2543,22 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: Colors.primary,
+  },
+  prepaymentRow: {
+    fontSize: 11,
+    marginBottom: 2,
+  },
+  paidBlueText: {
+    color: '#2563EB',
+    fontWeight: '600',
+  },
+  orderValueGreenText: {
+    color: '#16a34a',
+    fontWeight: '700',
+  },
+  prepayBlueBoldText: {
+    color: '#2563EB',
+    fontWeight: '700',
   },
   actionRow: {
     flexDirection: 'row',

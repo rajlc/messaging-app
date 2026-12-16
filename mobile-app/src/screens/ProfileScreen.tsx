@@ -19,6 +19,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Switch } from 'react-native';
 import { PhoneCall, Settings } from 'lucide-react-native';
+import { enableCallAssistant, disableCallAssistant, openBatterySettings } from '../services/CallAssistantService';
 
 export default function ProfileScreen({ navigation }: any) {
     const insets = useSafeAreaInsets();
@@ -53,11 +54,25 @@ const loadCallAssistantSetting = async () => {
 
 const toggleCallAssistant = async (value: boolean) => {
     try {
-        setIsCallAssistantEnabled(value);
-        await AsyncStorage.setItem('call_assistant_enabled', JSON.stringify(value));
         if (value) {
-            // We'll trigger permission requests later when we implement the native side
-            Alert.alert('Call Assistant', 'This feature will show a popup when you receive or make calls to help you create orders quickly.');
+            const res = await enableCallAssistant();
+            if (!res.ok) {
+                setIsCallAssistantEnabled(false);
+                Alert.alert('Call Assistant', res.reason || 'Could not enable.');
+                return;
+            }
+            setIsCallAssistantEnabled(true);
+            Alert.alert(
+                'Call Assistant enabled',
+                'After a call ends, you will get an "Add Order" notification. For best results, turn off battery optimization for this app.',
+                [
+                    { text: 'Later', style: 'cancel' },
+                    { text: 'Battery settings', onPress: openBatterySettings },
+                ]
+            );
+        } else {
+            await disableCallAssistant();
+            setIsCallAssistantEnabled(false);
         }
     } catch (error) {
         console.error('Failed to save call assistant setting', error);

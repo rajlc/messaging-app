@@ -1,6 +1,7 @@
 import { Controller, Get, Param, Query, UseGuards, Request, Post, Body } from '@nestjs/common';
 import { supabaseService } from '../supabase/supabase.service';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../auth/store-user.guard';
 import { MessagingGateway } from '../socket/messaging.gateway';
 import { ConversationTriageService } from './conversation-triage.service';
 
@@ -14,7 +15,7 @@ export class ConversationsController {
     /**
      * Get all conversations
      */
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Get()
     async getConversations(
         @Request() req,
@@ -112,8 +113,10 @@ export class ConversationsController {
     /**
      * Get messages for a specific conversation
      */
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Get(':id/messages')
     async getMessages(
+        @Request() req,
         @Param('id') id: string,
         @Query('limit') limit?: string,
         @Query('offset') offset?: string,
@@ -121,17 +124,21 @@ export class ConversationsController {
         const limitNum = limit ? parseInt(limit) : 10000;
         const offsetNum = offset ? parseInt(offset) : 0;
 
-        const messages = await supabaseService.getMessages(id, limitNum, offsetNum);
+        const messages = await supabaseService.getMessages(id, limitNum, offsetNum, req.user?.store_id);
         return messages;
     }
 
     /**
      * Mark a conversation as read
      */
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Post(':id/read')
-    async markAsRead(@Param('id') id: string) {
+    async markAsRead(@Request() req, @Param('id') id: string) {
         await supabaseService.markConversationAsRead(id);
+        this.messagingGateway.emitToStore(req.user?.store_id, 'conversationRead', {
+            conversationId: id,
+            unreadCount: 0,
+        });
         return { success: true };
     }
 

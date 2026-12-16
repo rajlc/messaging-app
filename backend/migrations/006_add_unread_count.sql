@@ -19,6 +19,7 @@ BEGIN
     ELSE
         UPDATE conversations 
         SET 
+            unread_count = 0,
             last_message = last_msg,
             last_message_at = NOW(),
             updated_at = NOW()

@@ -1,11 +1,12 @@
-import { Controller, Get, Post, Delete, Body, Param, HttpException, HttpStatus, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Delete, Body, Param, HttpException, HttpStatus, UseGuards, Request } from '@nestjs/common';
 import { CommentsService } from './comments.service';
 import { FacebookGraphService } from '../facebook/facebook-graph.service';
 import { ConfigService } from '@nestjs/config';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../auth/store-user.guard';
 import { supabaseService } from '../supabase/supabase.service';
 
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), StoreUserGuard)
 @Controller('api/comments')
 export class CommentsController {
     constructor(
@@ -15,8 +16,8 @@ export class CommentsController {
     ) { }
 
     @Get()
-    async getAllComments() {
-        return this.commentsService.getAllComments();
+    async getAllComments(@Request() req) {
+        return this.commentsService.getAllComments(req.user?.store_id);
     }
 
     @Get(':id')

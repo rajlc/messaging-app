@@ -1,11 +1,12 @@
-import { Controller, Post, Body, UseGuards } from '@nestjs/common';
+import { Controller, Post, Body, UseGuards, Request } from '@nestjs/common';
 import { supabaseService } from '../supabase/supabase.service';
 import { FacebookService } from './facebook.service';
 import { MessagingGateway } from '../socket/messaging.gateway';
 import { PagesController } from './pages/pages.controller';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../auth/store-user.guard';
 
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), StoreUserGuard)
 @Controller('api/messages')
 export class MessagesController {
     constructor(
@@ -14,7 +15,7 @@ export class MessagesController {
     ) { }
 
     @Post()
-    async saveMessage(@Body() messageData: {
+    async saveMessage(@Request() req, @Body() messageData: {
         customerId: string;
         text: string;
         sender: 'customer' | 'agent';
@@ -28,6 +29,7 @@ export class MessagesController {
                 customerName: messageData.customerId, // Will be updated when we fetch the name
                 platform: messageData.platform,
                 pageId: messageData.pageId,
+                storeId: req.user?.store_id,
             });
 
             // Save message
@@ -37,6 +39,7 @@ export class MessagesController {
                 sender: messageData.sender,
                 platform: messageData.platform,
                 pageId: messageData.pageId,
+                storeId: req.user?.store_id,
             });
 
             return {
@@ -53,7 +56,7 @@ export class MessagesController {
     }
 
     @Post('send')
-    async sendMessage(@Body() body: {
+    async sendMessage(@Request() req, @Body() body: {
         recipientId: string;
         text: string;
         platform: string;
@@ -140,6 +143,7 @@ export class MessagesController {
                 customerName: actualRecipientId,
                 platform: body.platform,
                 pageId: body.pageId,
+                storeId: req.user?.store_id,
             });
 
             // Note: For multi-image, we save a single "sent images" entry or multiple. 
@@ -148,6 +152,7 @@ export class MessagesController {
                 conversationId: conversation.id,
                 text: imageIds.length > 0 ? (body.text || `📷 Sent ${imageIds.length} image(s)`) : body.text,
                 sender: 'agent',
+                storeId: req.user?.store_id,
                 platform: body.platform,
                 messageId: lastFbMessageId, // CORRECTED TO messageId (camelCase)
                 pageId: body.pageId,

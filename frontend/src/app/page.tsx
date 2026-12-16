@@ -3,7 +3,7 @@
 import { useEffect, useState, useRef, Suspense, useCallback, Fragment } from 'react';
 import { useRouter, useSearchParams, usePathname } from 'next/navigation';
 import { io, Socket } from 'socket.io-client';
-import { Send, Instagram, Facebook, MessageCircle, ShoppingCart, ShoppingBag, Settings, Eye, Zap, Truck, Package, User, Image as ImageIcon, Paperclip, X, Camera, Reply, Edit2, Calendar, MapPin, Phone, Info, ClipboardList, Tag, AlertTriangle, HelpCircle } from 'lucide-react';
+import { Send, Instagram, Facebook, MessageCircle, ShoppingCart, ShoppingBag, Settings, Eye, Zap, Truck, Package, User, Image as ImageIcon, Paperclip, X, Camera, Reply, Edit2, Calendar, MapPin, Phone, Info, ClipboardList, Tag, AlertTriangle, HelpCircle, Check, CheckCircle2 } from 'lucide-react';
 import OrderModal from '@/components/OrderModal';
 import ViewOrderModal from '@/components/ViewOrderModal';
 import QuickReplyModal from '@/components/QuickReplyModal';
@@ -29,6 +29,9 @@ import SalesView from '@/components/sales/SalesView';
 import CommentsView from '@/components/CommentsView';
 import ManagePostView from '@/components/ManagePostView';
 import MarketplaceListingView from '@/components/MarketplaceListingView';
+import SuperadminDashboard from '@/components/SuperadminDashboard';
+import ShopInventoryView from '@/components/shop/ShopInventoryView';
+import ShopFullPosPage from '@/components/shop/ShopFullPosPage';
 import { useAuth } from '@/context/AuthContext';
 
 type PostComment = {
@@ -333,7 +336,7 @@ function UnifiedInboxContent() {
   const customerName = activeConversation?.customerName || 'Unknown Customer';
 
   // Derived state from URL
-  const activeView = (searchParams.get('view') as 'home' | 'messages' | 'orders' | 'settings' | 'profile' | 'report' | 'daily-report' | 'inventory-report' | 'finance' | 'delivery' | 'inventory' | 'sales' | 'manage-post' | 'marketplace-listing') || 'home';
+  const activeView = (searchParams.get('view') as 'home' | 'messages' | 'orders' | 'settings' | 'profile' | 'report' | 'daily-report' | 'inventory-report' | 'finance' | 'delivery' | 'inventory' | 'sales' | 'manage-post' | 'marketplace-listing' | 'shop-inventory' | 'shop-pos') || 'home';
 
   // Sync conversationType with URL 'type' parameter
   useEffect(() => {
@@ -345,7 +348,7 @@ function UnifiedInboxContent() {
     }
   }, [searchParams]);
 
-  const setActiveView = (view: 'home' | 'messages' | 'orders' | 'settings' | 'profile' | 'report' | 'daily-report' | 'inventory-report' | 'finance' | 'delivery' | 'inventory' | 'manage-post' | 'marketplace-listing', type?: string) => {
+  const setActiveView = (view: 'home' | 'messages' | 'orders' | 'settings' | 'profile' | 'report' | 'daily-report' | 'inventory-report' | 'finance' | 'delivery' | 'inventory' | 'manage-post' | 'marketplace-listing' | 'shop-inventory' | 'shop-pos', type?: string) => {
     const params = new URLSearchParams(searchParams.toString());
     params.set('view', view);
     if (type) {
@@ -518,7 +521,9 @@ function UnifiedInboxContent() {
 
           // Parallel fetch messages and orders
           const [msgRes] = await Promise.all([
-            fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${firstConv.id}/messages`),
+            fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${firstConv.id}/messages`, {
+              headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+            }),
             fetchCustomerOrders(firstConv.customerId)
           ]);
 
@@ -550,7 +555,9 @@ function UnifiedInboxContent() {
 
   // Socket setup effect
   useEffect(() => {
-    socketRef.current = io(process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3002');
+    socketRef.current = io(process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3002', {
+      auth: { token: typeof window !== 'undefined' ? localStorage.getItem('token') : '' }
+    });
 
     socketRef.current.on('connect', () => {
       console.log('Connected to WebSocket server');
@@ -640,7 +647,7 @@ function UnifiedInboxContent() {
           (c.customerId === conversationId)
         );
 
-        const shouldIncrementUnread = senderRole === 'customer' && !isMatch;
+        const isCustomerMsg = senderRole === 'customer';
         const msgDate = new Date(message.timestamp || message.created_at || Date.now());
 
         if (existingConvIndex >= 0) {
@@ -651,7 +658,7 @@ function UnifiedInboxContent() {
             ...c,
             lastMessage: isNewer ? message.text : c.lastMessage,
             timestamp: isNewer ? msgDate : new Date(c.timestamp),
-            unreadCount: shouldIncrementUnread ? c.unreadCount + 1 : 0,
+            unreadCount: isCustomerMsg ? (c.unreadCount || 0) + 1 : 0,
             hasPhoneNumber: c.hasPhoneNumber || (senderRole === 'customer' && hasPhoneNumber(message.text)),
             productName: c.productName || message.productName,
             productPrice: c.productPrice || message.productPrice,
@@ -669,7 +676,7 @@ function UnifiedInboxContent() {
               customerName: message.customerName || conversationId,
               lastMessage: message.text,
               timestamp: msgDate,
-              unreadCount: shouldIncrementUnread ? 1 : 0,
+              unreadCount: isCustomerMsg ? 1 : 0,
               messages: [newMessage],
               pageName: connectedPages.find(p => p.page_id === message.pageId)?.page_name,
               platform: message.platform || 'facebook',
@@ -704,7 +711,6 @@ function UnifiedInboxContent() {
 
         setConversations(prev => {
           const existingConvIndex = prev.findIndex(c => c.id === data.comment.conversation_id);
-          const isNotActive = !isMatch;
 
           if (existingConvIndex >= 0) {
             return prev.map(c =>
@@ -713,7 +719,7 @@ function UnifiedInboxContent() {
                   ...c,
                   lastMessage: `💬 Comment: ${data.comment.comment_text}`,
                   timestamp: new Date(),
-                  unreadCount: isNotActive ? c.unreadCount + 1 : 0,
+                  unreadCount: (c.unreadCount || 0) + 1,
                   hasPhoneNumber: c.hasPhoneNumber || hasPhoneNumber(data.comment.comment_text)
                 }
                 : c
@@ -726,7 +732,7 @@ function UnifiedInboxContent() {
                 customerName: data.comment.customer_name || data.customerId,
                 lastMessage: `💬 Comment: ${data.comment.comment_text}`,
                 timestamp: new Date(),
-                unreadCount: isNotActive ? 1 : 0,
+                unreadCount: 1,
                 messages: [commentMessage],
                 pageId: data.comment.page_id,
                 pageName: data.comment.page_name || connectedPages.find(p => p.page_id === data.comment.page_id)?.page_name,
@@ -752,6 +758,16 @@ function UnifiedInboxContent() {
           }
           return c;
         }));
+      }
+    });
+
+    socketRef.current.on('conversationRead', (data: { conversationId: string; unreadCount?: number }) => {
+      if (data?.conversationId) {
+        setConversations(prev => prev.map(c =>
+          (c.id === data.conversationId || c.customerId === data.conversationId)
+            ? { ...c, unreadCount: 0 }
+            : c
+        ));
       }
     });
 
@@ -816,7 +832,9 @@ function UnifiedInboxContent() {
         fetchCustomerOrders(firstConv.customerId);
 
         if (firstConv.id) {
-          fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${firstConv.id}/messages`)
+          fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${firstConv.id}/messages`, {
+            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+          })
             .then(res => res.json())
             .then(messagesData => {
               if (messagesData && messagesData.length > 0) {
@@ -914,12 +932,20 @@ function UnifiedInboxContent() {
 
     setMessages(prev => [...prev, newMessage]);
 
-    // Update conversation last message
+    // Update conversation last message and move to Done group (unreadCount: 0)
+    const convIdToMark = activeConversation?.id;
     setConversations(prev => prev.map(c =>
       (c.id === activeConversationId || c.customerId === activeConversationId)
-        ? { ...c, lastMessage: newMessage.text, timestamp: new Date() }
+        ? { ...c, lastMessage: newMessage.text, timestamp: new Date(), unreadCount: 0 }
         : c
     ).sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime()));
+
+    if (convIdToMark) {
+      fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${convIdToMark}/read`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+      }).catch(() => {});
+    }
 
     try {
       await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/messages/send`, {
@@ -1004,12 +1030,20 @@ function UnifiedInboxContent() {
 
     setMessages(curr => [...curr, newMessage]);
 
-    // Update conversation last message
+    // Update conversation last message and move to Done group (unreadCount: 0)
+    const convIdToMark = activeConversation?.id;
     setConversations(prev => prev.map(c =>
       (c.id === activeConversationId || c.customerId === activeConversationId)
-        ? { ...c, lastMessage: message, timestamp: new Date() }
+        ? { ...c, lastMessage: message, timestamp: new Date(), unreadCount: 0 }
         : c
     ).sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime()));
+
+    if (convIdToMark) {
+      fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${convIdToMark}/read`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+      }).catch(() => {});
+    }
 
     try {
       await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/messages/send`, {
@@ -1031,6 +1065,30 @@ function UnifiedInboxContent() {
   };
 
 
+  const handleMarkAsDone = async (convToMark?: Conversation) => {
+    const targetConv = convToMark || activeConversation;
+    if (!targetConv) return;
+
+    setConversations(prev => prev.map(c =>
+      (c.id && c.id === targetConv.id) || c.customerId === targetConv.customerId
+        ? { ...c, unreadCount: 0 }
+        : c
+    ));
+
+    try {
+      if (targetConv.id) {
+        await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${targetConv.id}/read`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${localStorage.getItem('token')}`
+          }
+        });
+      }
+    } catch (error) {
+      console.error('Failed to mark conversation as Done:', error);
+    }
+  };
+
   const handleConversationClick = async (conv: Conversation) => {
     // PREFER UUID (conv.id) to uniquely identify conversation. 
     // Fallback to customerId only if necessary (legacy behavior), but strictly UUID prevents cross-page merging.
@@ -1040,24 +1098,7 @@ function UnifiedInboxContent() {
     setSidebarView('details');
     setSelectedSidebarOrder(null);
 
-    // Reset unread count locally and in database
-    setConversations(prev => prev.map(c =>
-      c.id === conv.id ? { ...c, unreadCount: 0 } : c
-    ));
-
-    // Call API to mark as read
-    try {
-      if (conv.id) {
-        fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${conv.id}/read`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${localStorage.getItem('token')}`
-          }
-        }).catch(err => console.error('Failed to mark as read in DB:', err));
-      }
-    } catch (error) {
-      console.error('Error calling mark as read API:', error);
-    }
+    // Note: Conversations stay in Unread group until replied to or marked "Done" explicitly.
 
     // Load messages and comments
     try {
@@ -1065,7 +1106,9 @@ function UnifiedInboxContent() {
       // We skip the search-by-customer-id step because we already have the ID!
       let messagesData = [];
       if (conv.id) {
-        const messagesResponse = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${conv.id}/messages`);
+        const messagesResponse = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/conversations/${conv.id}/messages`, {
+          headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+        });
         if (messagesResponse.ok) {
           messagesData = await messagesResponse.json();
         }
@@ -1239,9 +1282,17 @@ function UnifiedInboxContent() {
 
   const isFilterActive = !!(filterPlatform || filterOrderStatus);
 
-  const messagesCount = conversations.filter(c => c.platform !== 'facebook_marketplace' && c.messages.some(m => m.type !== 'comment')).length;
-  const commentsCount = conversations.filter(c => c.messages.some(m => m.type === 'comment')).length;
-  const marketplaceCount = conversations.filter(c => c.platform === 'facebook_marketplace').length;
+  const unreadFilteredConversations = filteredConversations
+    .filter(c => (c.unreadCount || 0) > 0)
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+  const doneFilteredConversations = filteredConversations
+    .filter(c => (c.unreadCount || 0) === 0)
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+  const messagesCount = conversations.filter(c => c.platform !== 'facebook_marketplace' && (c.messages.length === 0 || c.messages.some(m => m.type !== 'comment')) && (c.unreadCount || 0) > 0).length;
+  const commentsCount = conversations.filter(c => c.messages.some(m => m.type === 'comment') && (c.unreadCount || 0) > 0).length;
+  const marketplaceCount = conversations.filter(c => c.platform === 'facebook_marketplace' && (c.unreadCount || 0) > 0).length;
 
 
 
@@ -1412,147 +1463,190 @@ function UnifiedInboxContent() {
           </div>
 
           <div className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar">
-            {filteredConversations.map((conv) => {
-              const convKey = conv.id || conv.customerId;
-              const isSameCustomer = activeConversation && conv.customerId === activeConversation.customerId && conv.id !== activeConversation.id;
-              return (
-                <div
-                  key={convKey}
-                  onClick={() => handleConversationClick(conv)}
-                  className={`py-6 px-5 border-b border-gray-100 dark:border-slate-800 cursor-pointer hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors ${activeConversationId === convKey
-                    ? 'bg-blue-50 dark:bg-slate-700/50 border-l-4 border-l-blue-600 pl-[15px]'
-                    : isSameCustomer
-                      ? 'bg-indigo-50/20 dark:bg-indigo-950/10 border-l-4 border-l-indigo-400 dark:border-l-indigo-500 pl-[15px]'
-                      : 'border-l-4 border-l-transparent pl-[19px]'
+            {(() => {
+              const renderConvItem = (conv: Conversation, isUnread: boolean) => {
+                const convKey = conv.id || conv.customerId;
+                const isSameCustomer = activeConversation && conv.customerId === activeConversation.customerId && conv.id !== activeConversation.id;
+                const isActive = activeConversationId === convKey;
+                return (
+                  <div
+                    key={convKey}
+                    onClick={() => handleConversationClick(conv)}
+                    className={`py-4 px-5 border-b border-gray-100 dark:border-slate-800 cursor-pointer transition-colors ${
+                      isActive
+                        ? 'bg-blue-50 dark:bg-slate-700/60 border-l-4 border-l-blue-600 pl-[15px]'
+                        : isSameCustomer
+                          ? 'bg-indigo-50/20 dark:bg-indigo-950/10 border-l-4 border-l-indigo-400 dark:border-l-indigo-500 pl-[15px]'
+                          : isUnread
+                            ? 'bg-blue-50/35 dark:bg-blue-950/15 hover:bg-blue-50/60 dark:hover:bg-blue-950/25 border-l-4 border-l-blue-500 pl-[15px]'
+                            : 'bg-emerald-50/20 dark:bg-emerald-950/10 hover:bg-emerald-50/40 dark:hover:bg-emerald-950/20 border-l-4 border-l-emerald-500/70 pl-[15px]'
                     }`}
-                >
-                  <div className="flex items-center gap-4">
-                    <div className="relative">
-                      <div className={`w-14 h-14 rounded-full flex items-center justify-center text-white text-xl font-bold overflow-hidden transition-transform ${activeConversationId === convKey ? 'scale-110 shadow-lg' : ''} ${(conv.customerId || '').length % 2 === 0 ? 'bg-gradient-to-br from-blue-500 to-indigo-600' :
-                        (conv.customerId || '').length % 3 === 0 ? 'bg-gradient-to-br from-purple-500 to-pink-600' :
-                          'bg-gradient-to-br from-teal-400 to-emerald-500'
-                        }`}>
-                        {conv.customerProfilePic ? (
-                          <img src={conv.customerProfilePic} alt={conv.customerName} className="w-full h-full object-cover" />
-                        ) : (
-                          conv.customerName ? conv.customerName.charAt(0).toUpperCase() : '?'
-                        )}
+                  >
+                    <div className="flex items-center gap-4">
+                      <div className="relative">
+                        <div className={`w-14 h-14 rounded-full flex items-center justify-center text-white text-xl font-bold overflow-hidden transition-transform ${isActive ? 'scale-105 shadow-lg' : ''} ${(conv.customerId || '').length % 2 === 0 ? 'bg-gradient-to-br from-blue-500 to-indigo-600' :
+                          (conv.customerId || '').length % 3 === 0 ? 'bg-gradient-to-br from-purple-500 to-pink-600' :
+                            'bg-gradient-to-br from-teal-400 to-emerald-500'
+                          }`}>
+                          {conv.customerProfilePic ? (
+                            <img src={conv.customerProfilePic} alt={conv.customerName} className="w-full h-full object-cover" />
+                          ) : (
+                            conv.customerName ? conv.customerName.charAt(0).toUpperCase() : '?'
+                          )}
+                        </div>
+                        <div className="absolute -bottom-1 -right-1 bg-white dark:bg-slate-900 p-1 rounded-full shadow-md">
+                          {getPlatformIcon(conv.platform || 'facebook')}
+                        </div>
                       </div>
-                      <div className="absolute -bottom-1 -right-1 bg-white dark:bg-slate-900 p-1 rounded-full shadow-md">
-                        {getPlatformIcon(conv.platform || 'facebook')}
-                      </div>
-                    </div>
-                    <div className="flex-1 min-w-0 flex flex-col gap-1.5">
-                      {/* Line 1: Name and Time */}
-                      <div className="flex justify-between items-center">
-                        <h3 className={`text-[16px] truncate flex items-center gap-1.5 ${conv.unreadCount > 0
-                          ? 'font-[850] text-black dark:text-white'
-                          : 'font-semibold text-slate-700 dark:text-slate-300'}`}>
-                          <span className="truncate">{conv.customerName}</span>
-                          {(conv.hasPhoneNumber || hasPhoneNumber(conv.customerName)) && (
-                            <span className="inline-flex items-center justify-center w-4.5 h-4.5 text-[10px] font-black bg-emerald-500 text-white rounded-full shadow-sm flex-shrink-0 animate-pulse" title="Phone number available">
-                              N
-                            </span>
-                          )}
-                          {/* AI Triage Status Badges */}
-                          {conv.aiTriageStatus === 'order_confirmed' && (
-                            <span
-                              className="inline-flex items-center justify-center w-4.5 h-4.5 text-white bg-emerald-600 rounded-full shadow-sm flex-shrink-0"
-                              title="Order Confirmed (Phone / Address given)"
-                            >
-                              <ShoppingBag size={11} className="stroke-[2.5]" />
-                            </span>
-                          )}
-                          {conv.aiTriageStatus === 'urgent_issue' && (
-                            <span
-                              className="inline-flex items-center justify-center w-4.5 h-4.5 text-white bg-rose-600 rounded-full shadow-sm flex-shrink-0 animate-bounce"
-                              title="Urgent Issue: Defect / damage / complaint reported"
-                            >
-                              <AlertTriangle size={11} className="stroke-[2.5]" />
-                            </span>
-                          )}
-                          {conv.aiTriageStatus === 'item_inquiry' && (
-                            <span
-                              className="inline-flex items-center justify-center w-4.5 h-4.5 text-white bg-amber-500 rounded-full shadow-sm flex-shrink-0"
-                              title="Product Inquiry / Price inquiry"
-                            >
-                              <HelpCircle size={11} className="stroke-[2.5]" />
-                            </span>
-                          )}
-                        </h3>
-                        <span className={`text-[11px] tabular-nums whitespace-nowrap ml-2 ${conv.unreadCount > 0
-                          ? 'text-blue-600 dark:text-blue-400 font-bold'
-                          : 'text-slate-400 dark:text-slate-500 font-medium'}`}>
-                          {new Date(conv.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                        </span>
-                      </div>
-
-                      {/* Line 2: Badges and Status */}
-                      {(() => {
-                        const isAiCutoff = conv.aiCutoffUntil ? new Date(conv.aiCutoffUntil).getTime() > Date.now() : false;
-                        return (
-                          <div className="flex items-center gap-2 flex-nowrap overflow-hidden">
-                            {(conv.pageName || connectedPages.find(p => p.page_id === conv.pageId)?.page_name) && (
-                              <span className={`text-[10px] px-2 py-0.5 font-bold rounded-md uppercase tracking-tighter border truncate max-w-[65%] flex-shrink-0 ${
-                                isSameCustomer 
-                                  ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-700/50' 
-                                  : 'bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400 border border-blue-100 dark:border-blue-800/30'
-                              }`}>
-                                {cleanPageName(conv.pageName || connectedPages.find(p => p.page_id === conv.pageId)?.page_name || '')}
+                      <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+                        {/* Line 1: Name and Time */}
+                        <div className="flex justify-between items-center">
+                          <h3 className={`text-[16px] truncate flex items-center gap-1.5 ${isUnread
+                            ? 'font-[850] text-black dark:text-white'
+                            : 'font-semibold text-slate-700 dark:text-slate-300'}`}>
+                            <span className="truncate">{conv.customerName}</span>
+                            {(conv.hasPhoneNumber || hasPhoneNumber(conv.customerName)) && (
+                              <span className="inline-flex items-center justify-center w-4.5 h-4.5 text-[10px] font-black bg-emerald-500 text-white rounded-full shadow-sm flex-shrink-0 animate-pulse" title="Phone number available">
+                                N
                               </span>
                             )}
-                            {conv.hasOrders && conv.orderStatus && (
-                              <span className={`text-[11px] px-2 py-0.5 rounded-md font-extrabold shadow-sm flex items-center gap-1 flex-shrink-0 ${getStatusColor(conv.orderStatus)}`}>
-                                {conv.orderNumber ? `#${conv.orderNumber}` : getStatusShortcode(conv.orderStatus)}
-                              </span>
-                            )}
-                            {isSameCustomer && (
-                              <span className="text-[10px] px-2 py-0.5 bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-400 font-extrabold rounded-md uppercase tracking-tighter border border-indigo-200 dark:border-indigo-800/50 flex-shrink-0 animate-pulse">
-                                Same Buyer
-                              </span>
-                            )}
-                            {isAiCutoff && (
-                              <span 
-                                className="text-[10px] px-2 py-0.5 bg-red-600 text-white font-black rounded-md uppercase tracking-tighter shadow-sm flex items-center gap-1 flex-shrink-0 animate-pulse"
-                                title="AI is currently cut off for this customer."
+                            {/* AI Triage Status Badges */}
+                            {conv.aiTriageStatus === 'order_confirmed' && (
+                              <span
+                                className="inline-flex items-center justify-center w-4.5 h-4.5 text-white bg-emerald-600 rounded-full shadow-sm flex-shrink-0"
+                                title="Order Confirmed (Phone / Address given)"
                               >
-                                <span className="w-1.5 h-1.5 bg-white rounded-full" />
-                                AI CUT OFF
+                                <ShoppingBag size={11} className="stroke-[2.5]" />
                               </span>
                             )}
-                          </div>
-                        );
-                      })()}
+                            {conv.aiTriageStatus === 'urgent_issue' && (
+                              <span
+                                className="inline-flex items-center justify-center w-4.5 h-4.5 text-white bg-rose-600 rounded-full shadow-sm flex-shrink-0 animate-bounce"
+                                title="Urgent Issue: Defect / damage / complaint reported"
+                              >
+                                <AlertTriangle size={11} className="stroke-[2.5]" />
+                              </span>
+                            )}
+                            {conv.aiTriageStatus === 'item_inquiry' && (
+                              <span
+                                className="inline-flex items-center justify-center w-4.5 h-4.5 text-white bg-amber-500 rounded-full shadow-sm flex-shrink-0"
+                                title="Product Inquiry / Price inquiry"
+                              >
+                                <HelpCircle size={11} className="stroke-[2.5]" />
+                              </span>
+                            )}
+                          </h3>
+                          <span className={`text-[11px] tabular-nums whitespace-nowrap ml-2 ${isUnread
+                            ? 'text-blue-600 dark:text-blue-400 font-bold'
+                            : 'text-slate-400 dark:text-slate-500 font-medium'}`}>
+                            {new Date(conv.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </div>
 
-                      {/* Line 3: Message Preview and Phone / Cut-Off Red Dot */}
-                      {(() => {
-                        const isAiCutoff = conv.aiCutoffUntil ? new Date(conv.aiCutoffUntil).getTime() > Date.now() : false;
-                        return (
-                          <div className="flex justify-between items-center gap-2">
-                            <p className={`text-[13px] truncate flex-1 ${conv.unreadCount > 0
-                              ? 'text-slate-900 dark:text-slate-100 font-bold'
-                              : 'text-slate-500 dark:text-slate-400 font-medium'}`}>
-                              {conv.lastMessage}
-                            </p>
-                            <div className="flex items-center gap-1.5 flex-shrink-0">
+                        {/* Line 2: Badges and Status */}
+                        {(() => {
+                          const isAiCutoff = conv.aiCutoffUntil ? new Date(conv.aiCutoffUntil).getTime() > Date.now() : false;
+                          return (
+                            <div className="flex items-center gap-2 flex-nowrap overflow-hidden">
+                              {(conv.pageName || connectedPages.find(p => p.page_id === conv.pageId)?.page_name) && (
+                                <span className={`text-[10px] px-2 py-0.5 font-bold rounded-md uppercase tracking-tighter border truncate max-w-[65%] flex-shrink-0 ${
+                                  isSameCustomer 
+                                    ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-700/50' 
+                                    : 'bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400 border border-blue-100 dark:border-blue-800/30'
+                                }`}>
+                                  {cleanPageName(conv.pageName || connectedPages.find(p => p.page_id === conv.pageId)?.page_name || '')}
+                                </span>
+                              )}
+                              {conv.hasOrders && conv.orderStatus && (
+                                <span className={`text-[11px] px-2 py-0.5 rounded-md font-extrabold shadow-sm flex items-center gap-1 flex-shrink-0 ${getStatusColor(conv.orderStatus)}`}>
+                                  {conv.orderNumber ? `#${conv.orderNumber}` : getStatusShortcode(conv.orderStatus)}
+                                </span>
+                              )}
+                              {isSameCustomer && (
+                                <span className="text-[10px] px-2 py-0.5 bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-400 font-extrabold rounded-md uppercase tracking-tighter border border-indigo-200 dark:border-indigo-800/50 flex-shrink-0 animate-pulse">
+                                  Same Buyer
+                                </span>
+                              )}
                               {isAiCutoff && (
                                 <span 
-                                  className="w-3 h-3 bg-red-600 rounded-full shadow-sm shadow-red-500/80 animate-pulse border-2 border-white dark:border-slate-800" 
+                                  className="text-[10px] px-2 py-0.5 bg-red-600 text-white font-black rounded-md uppercase tracking-tighter shadow-sm flex items-center gap-1 flex-shrink-0 animate-pulse"
                                   title="AI is currently cut off for this customer."
-                                />
-                              )}
-                              {conv.unreadCount > 0 && (
-                                <span className="w-3 h-3 bg-blue-600 dark:bg-blue-500 rounded-full shadow-sm shadow-blue-500/50" />
+                                >
+                                  <span className="w-1.5 h-1.5 bg-white rounded-full" />
+                                  AI CUT OFF
+                                </span>
                               )}
                             </div>
-                          </div>
-                        );
-                      })()}
+                          );
+                        })()}
+
+                        {/* Line 3: Message Preview and Phone / Cut-Off Red Dot */}
+                        {(() => {
+                          const isAiCutoff = conv.aiCutoffUntil ? new Date(conv.aiCutoffUntil).getTime() > Date.now() : false;
+                          return (
+                            <div className="flex justify-between items-center gap-2">
+                              <p className={`text-[13px] truncate flex-1 ${isUnread
+                                ? 'text-slate-900 dark:text-slate-100 font-bold'
+                                : 'text-slate-500 dark:text-slate-400 font-medium'}`}>
+                                {conv.lastMessage}
+                              </p>
+                              <div className="flex items-center gap-1.5 flex-shrink-0">
+                                {isAiCutoff && (
+                                  <span 
+                                    className="w-3 h-3 bg-red-600 rounded-full shadow-sm shadow-red-500/80 animate-pulse border-2 border-white dark:border-slate-800" 
+                                    title="AI is currently cut off for this customer."
+                                  />
+                                )}
+                                {isUnread ? (
+                                  <span className="w-2.5 h-2.5 bg-blue-600 dark:bg-blue-500 rounded-full shadow-sm shadow-blue-500/50" />
+                                ) : (
+                                  <span className="w-2 h-2 bg-emerald-500/70 rounded-full" title="Done" />
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
+                      </div>
                     </div>
                   </div>
-                </div>
+                );
+              };
+
+              return (
+                <>
+                  {/* UNREAD GROUP (Always at top) */}
+                  <div className="sticky top-0 z-10 px-4 py-2 bg-blue-50/90 dark:bg-slate-800/95 backdrop-blur border-y border-blue-200/70 dark:border-blue-900/50 flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
+                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-blue-700 dark:text-blue-400">
+                        Unread
+                      </span>
+                    </div>
+                    <span className="bg-blue-600 text-white text-[11px] font-bold rounded-full min-w-[1.35rem] h-5 flex items-center justify-center px-1.5 shadow-sm">
+                      {unreadFilteredConversations.length}
+                    </span>
+                  </div>
+                  {unreadFilteredConversations.length > 0 ? (
+                    unreadFilteredConversations.map(c => renderConvItem(c, true))
+                  ) : (
+                    <div className="px-5 py-3 text-xs text-slate-400 dark:text-slate-500 italic border-b border-gray-100 dark:border-slate-800">
+                      All caught up — no unread messages
+                    </div>
+                  )}
+
+                  {/* DONE GROUP (No count badge in header) */}
+                  <div className="sticky top-0 z-10 px-4 py-2 bg-emerald-50/90 dark:bg-slate-800/95 backdrop-blur border-y border-emerald-200/70 dark:border-emerald-900/50 flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                        Done
+                      </span>
+                    </div>
+                  </div>
+                  {doneFilteredConversations.map(c => renderConvItem(c, false))}
+                </>
               );
-            })}
+            })()}
 
             {filteredConversations.length === 0 && (
               <div className="p-8 text-center text-slate-500 dark:text-slate-400">
@@ -1601,7 +1695,22 @@ function UnifiedInboxContent() {
                 )}
               </div>
             </div>
-            <div className="flex gap-2">
+            <div className="flex items-center gap-2">
+              {activeConversation && (
+                <button
+                  onClick={() => handleMarkAsDone()}
+                  disabled={(activeConversation.unreadCount || 0) === 0}
+                  className={`px-3.5 py-2 rounded-lg text-sm font-semibold transition-all flex items-center gap-1.5 border ${
+                    (activeConversation.unreadCount || 0) > 0
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-sm cursor-pointer'
+                      : 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/50 cursor-default'
+                  }`}
+                  title={(activeConversation.unreadCount || 0) > 0 ? 'Mark conversation as Done' : 'Already in Done group'}
+                >
+                  <CheckCircle2 size={16} />
+                  Done
+                </button>
+              )}
               <button onClick={() => { setOrderModalMode('create'); setIsOrderModalOpen(true); }} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-sm font-semibold transition-all">
                 Create Order
               </button>
@@ -2170,6 +2279,8 @@ function UnifiedInboxContent() {
       case 'sales': return <SalesView />;
       case 'manage-post': return <ManagePostView />;
       case 'marketplace-listing': return <MarketplaceListingView />;
+      case 'shop-inventory': return <ShopInventoryView />;
+      case 'shop-pos': return <ShopFullPosPage />;
       default: return renderMessagesView();
     }
   };
@@ -2239,6 +2350,12 @@ function UnifiedInboxContent() {
 
 
 export default function UnifiedInboxPage() {
+  const { user } = useAuth();
+
+  if (user?.role === 'superadmin') {
+    return <SuperadminDashboard />;
+  }
+
   return (
     <Suspense fallback={<div className="flex h-screen items-center justify-center bg-gray-50 dark:bg-slate-900 text-slate-600 dark:text-white">Loading...</div>}>
       <UnifiedInboxContent />

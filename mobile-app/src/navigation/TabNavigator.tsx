@@ -12,7 +12,6 @@ import MessagesNavigator from './MessagesNavigator';
 import OrdersScreen from '../screens/OrdersScreen';
 import MoreScreen from '../screens/MoreScreen';
 import MyDeliveryScreen from '../screens/MyDeliveryScreen';
-import { startCallAssistant, stopCallAssistant, setCallListener } from '../services/CallAssistantService';
 import CallAssistantPopup from '../components/CallAssistantPopup';
 
 const Tab = createBottomTabNavigator();
@@ -82,34 +81,8 @@ export default function TabNavigator() {
 
     const [popupData, setPopupData] = useState<any>(null);
 
-    useEffect(() => {
-        if (isAdminOrEditor) {
-            if (typeof startCallAssistant === 'function') {
-                startCallAssistant();
-            }
-            if (typeof setCallListener === 'function') {
-                setCallListener((data) => {
-                    setPopupData(data);
-                });
-            }
-        } else {
-            if (typeof stopCallAssistant === 'function') {
-                stopCallAssistant();
-            }
-            if (typeof setCallListener === 'function') {
-                setCallListener(() => {});
-            }
-        }
-        
-        return () => {
-            if (typeof stopCallAssistant === 'function') {
-                stopCallAssistant();
-            }
-            if (typeof setCallListener === 'function') {
-                setCallListener(() => {});
-            }
-        };
-    }, [isAdminOrEditor]);
+    // Call detection now runs natively (see modules/call-state) and shows a
+    // notification after the call ends; RootNavigator handles the deep link.
 
     const renderPopup = () => {
         if (!popupData) return null;

@@ -28,6 +28,8 @@ import { PublishingModule } from './publishing/publishing.module';
 import { MarketplaceModule } from './marketplace/marketplace.module';
 import { KeepAliveModule } from './keep-alive/keep-alive.module';
 import { GrowthModule } from './growth/growth.module';
+import { SuperadminModule } from './superadmin/superadmin.module';
+import { ShopInventoryModule } from './shop-inventory/shop-inventory.module';
 
 import { AppService } from './app.service';
 
@@ -41,6 +43,8 @@ import { AppService } from './app.service';
     LogisticsModule,
     UsersModule,
     AuthModule,
+    SuperadminModule,
+    ShopInventoryModule,
     OrdersModule,
     MessagingModule,
     TemplatesModule,

@@ -15,10 +15,13 @@ import {
     Alert,
     Clipboard,
     Modal,
+    ScrollView,
+    Dimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors, Spacing, Radius } from '../theme/theme';
-import { ChevronLeft, Send, Plus, Camera, Mic, MessageCircle, X } from 'lucide-react-native';
+import { ChevronLeft, Send, Plus, Camera, Mic, MessageCircle, X, Sparkles, Zap } from 'lucide-react-native';
+import ChatIntelligenceView from '../components/ChatIntelligenceView';
 import { supabase } from '../api/supabase';
 import { format } from 'date-fns';
 import * as ImagePicker from 'expo-image-picker';
@@ -67,6 +70,10 @@ export default function ChatDetailScreen({ route, navigation }: any) {
     const [latestOrder, setLatestOrder] = useState<Order | null>(null);
     const [ordersModalVisible, setOrdersModalVisible] = useState(false);
     const flatListRef = useRef<FlatList>(null);
+    const horizontalScrollRef = useRef<ScrollView>(null);
+    const { width: SCREEN_WIDTH } = Dimensions.get('window');
+    const [currentPage, setCurrentPage] = useState<number>(0);
+    const [currentTriage, setCurrentTriage] = useState<any>(route.params?.initialTriage || null);
     const insets = useSafeAreaInsets();
 
     const checkPageOnlineStatus = async (targetPageId: string | null) => {
@@ -255,12 +262,12 @@ export default function ChatDetailScreen({ route, navigation }: any) {
                 },
                 (payload) => {
                     const newMessage = payload.new as any;
-                    setMessages((prev) => {
+                    setMessages((prev: Message[]) => {
                         // 1. If exact message ID already exists, ignore
-                        if (prev.some((m) => m.id === newMessage.id)) return prev;
+                        if (prev.some((m: Message) => m.id === newMessage.id)) return prev;
 
                         // 2. If an optimistic message or duplicate exists for agent with same text within 15s, replace it
-                        const duplicateIndex = prev.findIndex(m =>
+                        const duplicateIndex = prev.findIndex((m: Message) =>
                             m.sender === newMessage.sender &&
                             (m.text === newMessage.text || (newMessage.file_type === 'image' && m.file_type === 'image')) &&
                             Math.abs(new Date(m.created_at).getTime() - new Date(newMessage.created_at).getTime()) < 15000
@@ -330,6 +337,11 @@ export default function ChatDetailScreen({ route, navigation }: any) {
                 setShowQuickReplies(false);
                 return true;
             }
+            if (currentPage === 1) {
+                horizontalScrollRef.current?.scrollTo({ x: 0, animated: true });
+                setCurrentPage(0);
+                return true;
+            }
             return false;
         };
 
@@ -339,7 +351,7 @@ export default function ChatDetailScreen({ route, navigation }: any) {
         );
 
         return () => backHandler.remove();
-    }, [showQuickReplies]);
+    }, [showQuickReplies, currentPage]);
 
     const extractPhoneNumber = () => {
         const phoneRegex = /(\b9\d{9}\b)/;
@@ -416,7 +428,7 @@ export default function ChatDetailScreen({ route, navigation }: any) {
             file_type: fileType || (imageUrl ? 'image' : 'text')
         };
 
-        setMessages(prev => [optimisticMsg, ...prev]);
+        setMessages((prev: Message[]) => [optimisticMsg, ...prev]);
 
         try {
             console.log('📤 Sending to API:', `${API_URL}/api/messages/send`);
@@ -448,7 +460,7 @@ export default function ChatDetailScreen({ route, navigation }: any) {
             const resData = await response.json();
             if (resData && resData.data && resData.data.id) {
                 const savedMsg = resData.data;
-                setMessages(prev => prev.map(m => (m.id === optimisticId ? {
+                setMessages((prev: Message[]) => prev.map((m: Message) => (m.id === optimisticId ? {
                     id: savedMsg.id,
                     conversation_id: savedMsg.conversation_id || conversationId,
                     text: savedMsg.text || textToSend,
@@ -461,10 +473,12 @@ export default function ChatDetailScreen({ route, navigation }: any) {
             }
 
             console.log('✅ Message sent successfully via API');
+            // Also ensure unread_count is reset to 0 so conversation moves to Done group
+            supabase.from('conversations').update({ unread_count: 0 }).eq('id', conversationId).then(() => {});
         } catch (error: any) {
             console.error('❌ Error sending message:', error);
             // Remove optimistic message on failure
-            setMessages(prev => prev.filter(m => m.id !== optimisticId));
+            setMessages((prev: Message[]) => prev.filter((m: Message) => m.id !== optimisticId));
             alert('Error sending message: ' + (error.message || 'Unknown error'));
         }
     };
@@ -525,156 +539,301 @@ export default function ChatDetailScreen({ route, navigation }: any) {
 
     return (
         <View style={styles.container}>
-            {/* Custom Header stays at the top */}
-            <View style={[styles.header, { paddingTop: insets.top }]}>
-                <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
-                    <ChevronLeft size={24} color={Colors.primary} />
-                </TouchableOpacity>
-                <Image source={{ uri: avatarUrl }} style={styles.headerAvatar} />
-                <View style={styles.headerInfo}>
-                    <Text style={styles.headerName} numberOfLines={1}>{customerName}</Text>
-                    <Text style={styles.headerStatus}>Active now</Text>
-                </View>
-
-                <TouchableOpacity onPress={handleCreateOrder} style={styles.headerPlusButton}>
-                    <Plus size={24} color={Colors.primary} />
-                </TouchableOpacity>
-
-                {latestOrder && (
-                    <TouchableOpacity
-                        style={[
-                            styles.orderBadge,
-                            {
-                                backgroundColor:
-                                    orders.length > 1 ? Colors.primary :
-                                        latestOrder.order_status === 'New Order' ? '#FEF9C3' :
-                                            latestOrder.order_status === 'Shipped' ? '#DBEAFE' :
-                                                latestOrder.order_status === 'Delivered' ? '#DCFCE7' :
-                                                    latestOrder.order_status === 'Returned' ? '#FEE2E2' : '#F3F4F6'
-                            }
-                        ]}
-                        onPress={() => {
-                            if (orders.length > 1) {
-                                setOrdersModalVisible(true);
-                            } else {
-                                navigation.navigate('OrderDetails', { orderId: latestOrder.id });
-                            }
-                        }}
-                    >
-                        <Text style={[
-                            styles.orderBadgeText,
-                            {
-                                color:
-                                    orders.length > 1 ? Colors.white :
-                                        latestOrder.order_status === 'New Order' ? '#854D0E' :
-                                            latestOrder.order_status === 'Shipped' ? '#1E40AF' :
-                                                latestOrder.order_status === 'Delivered' ? '#166534' :
-                                                    latestOrder.order_status === 'Returned' ? '#991B1B' : '#374151'
-                            }
-                        ]}>
-                            {orders.length > 1 ? '#Orders' : `#${latestOrder.order_number}`}
-                        </Text>
-                    </TouchableOpacity>
-                )}
-            </View>
-
-            {/* Offline Marketplace Warning Banner */}
-            {isMarketplace && !isPageOnline && (
-                <View style={styles.offlineBanner}>
-                    <Text style={styles.offlineBannerTitle}>Marketplace Profile is Offline</Text>
-                    <Text style={styles.offlineBannerText}>
-                        Please open Facebook Marketplace on your browser and verify that the Chrome Extension / backend runner is logged in and Online.
-                    </Text>
-                </View>
-            )}
-
-            {/* Marketplace Listing Card */}
-            {(productName || productPrice) && (
-                <View style={styles.listingCard}>
-                    <Text style={styles.listingCardTag}>MARKETPLACE LISTING</Text>
-                    {productName ? <Text style={styles.listingCardTitle}>{productName}</Text> : null}
-                    {productPrice ? <Text style={styles.listingCardPrice}>{productPrice}</Text> : null}
-                </View>
-            )}
-
-            <KeyboardAvoidingView
+            {/* Horizontal Swiping Container: Page 0 = Customer Messages, Page 1 = Chat Intelligence */}
+            <ScrollView
+                ref={horizontalScrollRef}
+                horizontal
+                pagingEnabled
+                showsHorizontalScrollIndicator={false}
                 style={{ flex: 1 }}
-                behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-                keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
+                onMomentumScrollEnd={(e) => {
+                    const page = Math.round(e.nativeEvent.contentOffset.x / SCREEN_WIDTH);
+                    setCurrentPage(page);
+                }}
             >
-                <View style={{ flex: 1 }}>
-                    {loading ? (
-                        <View style={styles.centerContainer}>
-                            <ActivityIndicator size="large" color={Colors.primary} />
+                {/* PAGE 0: Standard Chat Messages View */}
+                <View style={{ width: SCREEN_WIDTH, flex: 1, backgroundColor: Colors.white }}>
+                    {/* Customer Chat Header */}
+                    <View style={[styles.header, { paddingTop: insets.top }]}>
+                        <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
+                            <ChevronLeft size={24} color={Colors.primary} />
+                        </TouchableOpacity>
+                        <Image source={{ uri: avatarUrl }} style={styles.headerAvatar} />
+                        <View style={styles.headerInfo}>
+                            <Text style={styles.headerName} numberOfLines={1}>{customerName}</Text>
+                            <Text style={styles.headerStatus}>Active now</Text>
                         </View>
-                    ) : (
-                        <FlatList
-                            ref={flatListRef}
-                            data={messages}
-                            inverted={true}
-                            keyExtractor={(item) => item.id}
-                            renderItem={renderMessage}
-                            contentContainerStyle={styles.messageList}
-                        />
+
+                        {/* Top Header Right Actions: Intelligence & '+' Create Order */}
+                        <View style={styles.headerRightActions}>
+                            {/* Intelligence Button */}
+                            <TouchableOpacity
+                                onPress={() => {
+                                    horizontalScrollRef.current?.scrollTo({ x: SCREEN_WIDTH, animated: true });
+                                    setCurrentPage(1);
+                                }}
+                                style={styles.headerIntelligenceButton}
+                                activeOpacity={0.7}
+                            >
+                                <Sparkles size={14} color="#4F46E5" />
+                                <Text style={styles.headerIntelligenceText}>Intelligence</Text>
+                                {currentTriage && (
+                                    <View style={[
+                                        styles.tabDot,
+                                        currentTriage.status === 'urgent_issue' ? { backgroundColor: '#E11D48' } :
+                                        currentTriage.status === 'order_confirmed' ? { backgroundColor: '#059669' } :
+                                        currentTriage.status === 'item_inquiry' ? { backgroundColor: '#D97706' } :
+                                        { backgroundColor: '#4F46E5' }
+                                    ]} />
+                                )}
+                            </TouchableOpacity>
+
+                            {/* '+' Button (Create Order) */}
+                            <TouchableOpacity
+                                onPress={handleCreateOrder}
+                                style={styles.headerPlusButton}
+                                activeOpacity={0.7}
+                            >
+                                <Plus size={20} color={Colors.primary} />
+                            </TouchableOpacity>
+
+                            {/* Order Badge (if exists) */}
+                            {latestOrder && (
+                                <TouchableOpacity
+                                    style={[
+                                        styles.orderBadge,
+                                        {
+                                            backgroundColor:
+                                                orders.length > 1 ? Colors.primary :
+                                                    latestOrder.order_status === 'New Order' ? '#FEF9C3' :
+                                                        latestOrder.order_status === 'Shipped' ? '#DBEAFE' :
+                                                            latestOrder.order_status === 'Delivered' ? '#DCFCE7' :
+                                                                latestOrder.order_status === 'Returned' ? '#FEE2E2' : '#F3F4F6'
+                                        }
+                                    ]}
+                                    onPress={() => {
+                                        if (orders.length > 1) {
+                                            setOrdersModalVisible(true);
+                                        } else {
+                                            navigation.navigate('OrderDetails', { orderId: latestOrder.id });
+                                        }
+                                    }}
+                                >
+                                    <Text style={[
+                                        styles.orderBadgeText,
+                                        {
+                                            color:
+                                                orders.length > 1 ? Colors.white :
+                                                    latestOrder.order_status === 'New Order' ? '#854D0E' :
+                                                        latestOrder.order_status === 'Shipped' ? '#1E40AF' :
+                                                            latestOrder.order_status === 'Delivered' ? '#166534' :
+                                                                latestOrder.order_status === 'Returned' ? '#991B1B' : '#374151'
+                                        }
+                                    ]}>
+                                        {orders.length > 1 ? '#Orders' : `#${latestOrder.order_number}`}
+                                    </Text>
+                                </TouchableOpacity>
+                            )}
+                        </View>
+                    </View>
+
+                    {/* Offline Marketplace Warning Banner */}
+                    {isMarketplace && !isPageOnline && (
+                        <View style={styles.offlineBanner}>
+                            <Text style={styles.offlineBannerTitle}>Marketplace Profile is Offline</Text>
+                            <Text style={styles.offlineBannerText}>
+                                Please open Facebook Marketplace on your browser and verify that the Chrome Extension / backend runner is logged in and Online.
+                            </Text>
+                        </View>
                     )}
 
-                    {/* Quick Replies Modal/Sheet */}
-                    {showQuickReplies && (
-                        <View style={styles.quickRepliesContainer}>
-                            <Text style={styles.quickReplyTitle}>Quick Replies</Text>
-                            <View style={styles.quickReplyGrid}>
-                                {quickReplies.map((reply, index) => (
-                                    <TouchableOpacity
-                                        key={index}
-                                        style={styles.quickReplyChip}
-                                        onPress={() => {
-                                            setInputText(reply.message);
-                                            setShowQuickReplies(false);
-                                        }}
+                    {/* Marketplace Listing Card */}
+                    {(productName || productPrice) && (
+                        <View style={styles.listingCard}>
+                            <Text style={styles.listingCardTag}>MARKETPLACE LISTING</Text>
+                            {productName ? <Text style={styles.listingCardTitle}>{productName}</Text> : null}
+                            {productPrice ? <Text style={styles.listingCardPrice}>{productPrice}</Text> : null}
+                        </View>
+                    )}
+
+                    <KeyboardAvoidingView
+                        style={{ flex: 1 }}
+                        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+                        keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
+                    >
+                        <View style={{ flex: 1 }}>
+                            {loading ? (
+                                <View style={styles.centerContainer}>
+                                    <ActivityIndicator size="large" color={Colors.primary} />
+                                </View>
+                            ) : (
+                                <FlatList
+                                    ref={flatListRef}
+                                    data={messages}
+                                    inverted={true}
+                                    keyExtractor={(item) => item.id}
+                                    renderItem={renderMessage}
+                                    contentContainerStyle={styles.messageList}
+                                />
+                            )}
+
+                            {/* Beautiful Quick Replies Drawer */}
+                            {showQuickReplies && (
+                                <View style={styles.quickRepliesDrawer}>
+                                    <View style={styles.quickRepliesDrawerHeader}>
+                                        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                                            <Zap size={14} color="#6366F1" style={{ marginRight: 4 }} />
+                                            <Text style={styles.quickRepliesDrawerTitle}>Quick Replies</Text>
+                                        </View>
+                                        <TouchableOpacity
+                                            onPress={() => setShowQuickReplies(false)}
+                                            style={styles.quickRepliesCloseButton}
+                                        >
+                                            <X size={16} color="#64748B" />
+                                        </TouchableOpacity>
+                                    </View>
+                                    <ScrollView
+                                        horizontal
+                                        showsHorizontalScrollIndicator={false}
+                                        contentContainerStyle={styles.quickRepliesScroll}
                                     >
-                                        <Text style={styles.quickReplyText}>{reply.title}</Text>
+                                        {quickReplies.map((reply: any, index: number) => (
+                                            <TouchableOpacity
+                                                key={index}
+                                                style={styles.quickReplyChip}
+                                                onPress={() => {
+                                                    setInputText(reply.message);
+                                                    setShowQuickReplies(false);
+                                                }}
+                                                activeOpacity={0.7}
+                                            >
+                                                <Text style={styles.quickReplyChipText}>{reply.title}</Text>
+                                            </TouchableOpacity>
+                                        ))}
+                                        {quickReplies.length === 0 && (
+                                            <Text style={styles.noQuickRepliesText}>No quick replies found</Text>
+                                        )}
+                                    </ScrollView>
+                                </View>
+                            )}
+
+                            {/* Beautiful Bottom Input Bar */}
+                            <View style={[
+                                styles.inputBar,
+                                { paddingBottom: Math.max(insets.bottom, 8) }
+                            ]}>
+                                {/* Left Action Buttons: Camera & '+' */}
+                                <View style={styles.inputLeftActions}>
+                                    <TouchableOpacity
+                                        style={styles.actionCircleButton}
+                                        onPress={pickImage}
+                                        activeOpacity={0.7}
+                                    >
+                                        <Camera size={19} color="#475569" />
                                     </TouchableOpacity>
-                                ))}
+
+                                    <TouchableOpacity
+                                        style={[styles.actionCircleButton, styles.plusActionButton]}
+                                        onPress={handleCreateOrder}
+                                        activeOpacity={0.7}
+                                    >
+                                        <Plus size={19} color={Colors.primary} />
+                                    </TouchableOpacity>
+                                </View>
+
+                                {/* Message Type Input Box */}
+                                <View style={styles.inputContainer}>
+                                    <TextInput
+                                        style={styles.input}
+                                        placeholder="Type a message..."
+                                        placeholderTextColor="#94A3B8"
+                                        value={inputText}
+                                        onChangeText={setInputText}
+                                        multiline
+                                    />
+                                    <TouchableOpacity
+                                        style={[
+                                            styles.quickRepliesToggleButton,
+                                            showQuickReplies && styles.quickRepliesToggleButtonActive
+                                        ]}
+                                        onPress={() => setShowQuickReplies(!showQuickReplies)}
+                                        activeOpacity={0.7}
+                                    >
+                                        <Zap size={18} color={showQuickReplies ? Colors.primary : "#6366F1"} />
+                                    </TouchableOpacity>
+                                </View>
+
+                                {/* Send Button */}
+                                {inputText.trim().length > 0 ? (
+                                    <TouchableOpacity
+                                        onPress={() => handleSend()}
+                                        disabled={sending}
+                                        style={styles.sendButton}
+                                        activeOpacity={0.7}
+                                    >
+                                        {sending ? (
+                                            <ActivityIndicator size="small" color="#FFFFFF" />
+                                        ) : (
+                                            <Send size={16} color="#FFFFFF" />
+                                        )}
+                                    </TouchableOpacity>
+                                ) : null}
                             </View>
                         </View>
-                    )}
-
-                    <View style={[
-                        styles.inputBar,
-                        { paddingBottom: Math.max(insets.bottom, Spacing.s) }
-                    ]}>
-                        <TouchableOpacity style={styles.inputAction} onPress={pickImage}>
-                            <Camera size={24} color={Colors.primary} />
-                        </TouchableOpacity>
-                        <View style={styles.inputContainer}>
-                            <TextInput
-                                style={styles.input}
-                                placeholder="Message..."
-                                value={inputText}
-                                onChangeText={setInputText}
-                                multiline
-                            />
-                        </View>
-
-                        <TouchableOpacity
-                            style={styles.inputAction}
-                            onPress={() => setShowQuickReplies(!showQuickReplies)}
-                        >
-                            <MessageCircle size={24} color={Colors.primary} />
-                        </TouchableOpacity>
-
-                        <TouchableOpacity style={styles.inputAction} onPress={handleCreateOrder}>
-                            <Plus size={24} color={Colors.primary} />
-                        </TouchableOpacity>
-
-                        {inputText.trim() ? (
-                            <TouchableOpacity onPress={() => handleSend()} disabled={sending} style={styles.sendButton}>
-                                <Send size={24} color={Colors.primary} />
-                            </TouchableOpacity>
-                        ) : null}
-                    </View>
+                    </KeyboardAvoidingView>
                 </View>
-            </KeyboardAvoidingView>
+
+                {/* PAGE 1: Chat Intelligence View (Revealed when sliding right to left) */}
+                <View style={{ width: SCREEN_WIDTH, flex: 1, backgroundColor: '#F8FAFC' }}>
+                    {/* Chat Intelligence Header with Back button to Messages */}
+                    <View style={[styles.intelligenceHeader, { paddingTop: insets.top }]}>
+                        <TouchableOpacity
+                            onPress={() => {
+                                horizontalScrollRef.current?.scrollTo({ x: 0, animated: true });
+                                setCurrentPage(0);
+                            }}
+                            style={styles.intelligenceBackButton}
+                            activeOpacity={0.7}
+                        >
+                            <ChevronLeft size={24} color={Colors.text} />
+                        </TouchableOpacity>
+                        <View style={styles.intelligenceHeaderTitleRow}>
+                            <Sparkles size={18} color="#4F46E5" style={{ marginRight: 6 }} />
+                            <Text style={styles.intelligenceHeaderTitle}>Chat Intelligence</Text>
+                        </View>
+                        <TouchableOpacity
+                            onPress={handleCreateOrder}
+                            style={styles.intelligenceHeaderPlusButton}
+                            activeOpacity={0.7}
+                        >
+                            <Plus size={18} color={Colors.primary} />
+                        </TouchableOpacity>
+                    </View>
+
+                    <ChatIntelligenceView
+                        conversationId={conversationId}
+                        customerName={customerName}
+                        customerId={customerId}
+                        pageName={pageName || ''}
+                        platform={platformName || ''}
+                        initialTriage={currentTriage}
+                        token={token}
+                        onTriageChange={(newTriage) => setCurrentTriage(newTriage)}
+                        onCreateOrderPrefill={(prefill) => {
+                            navigation.navigate('CreateOrder', {
+                                conversationId,
+                                customerId,
+                                customerName,
+                                platform: platformName,
+                                pageName,
+                                pageId,
+                                phone: prefill.phone,
+                                address: prefill.address
+                            });
+                        }}
+                    />
+                </View>
+            </ScrollView>
 
             {/* Multiple Orders Modal */}
             <Modal
@@ -828,68 +987,6 @@ const styles = StyleSheet.create({
     customerMessageText: {
         color: Colors.text,
     },
-    inputBar: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingHorizontal: Spacing.s,
-        paddingVertical: Spacing.s,
-        borderTopWidth: 0.5,
-        borderTopColor: Colors.border,
-        backgroundColor: Colors.white,
-    },
-    inputAction: {
-        padding: Spacing.s,
-    },
-    inputContainer: {
-        flex: 1,
-        flexDirection: 'row',
-        alignItems: 'center',
-        backgroundColor: '#F0F2F5',
-        borderRadius: 20,
-        paddingHorizontal: Spacing.m,
-        marginHorizontal: Spacing.s,
-        minHeight: 36,
-    },
-    input: {
-        flex: 1,
-        fontSize: 16,
-        maxHeight: 100,
-        paddingVertical: 8,
-        color: Colors.text,
-    },
-    sendButton: {
-        padding: Spacing.s,
-        marginLeft: Spacing.s,
-    },
-    quickRepliesContainer: {
-        backgroundColor: '#F9FAFB',
-        borderTopWidth: 1,
-        borderTopColor: Colors.border,
-        padding: Spacing.m,
-    },
-    quickReplyTitle: {
-        fontSize: 12,
-        fontWeight: 'bold',
-        color: Colors.textSecondary,
-        marginBottom: Spacing.s,
-    },
-    quickReplyGrid: {
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        gap: 8,
-    },
-    quickReplyChip: {
-        backgroundColor: Colors.white,
-        borderWidth: 1,
-        borderColor: Colors.border,
-        borderRadius: 16,
-        paddingHorizontal: 12,
-        paddingVertical: 6,
-    },
-    quickReplyText: {
-        fontSize: 13,
-        color: Colors.text,
-    },
     // Modal Styles
     modalOverlay: {
         flex: 1,
@@ -982,5 +1079,186 @@ const styles = StyleSheet.create({
         fontWeight: '700',
         color: '#10B981',
         marginTop: 2,
+    },
+    headerRightActions: {
+        flexDirection: 'row',
+        alignItems: 'center',
+    },
+    headerIntelligenceButton: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: '#EEF2FF',
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 16,
+        borderWidth: 1,
+        borderColor: '#E0E7FF',
+        marginRight: 4,
+    },
+    headerIntelligenceText: {
+        fontSize: 12,
+        fontWeight: '700',
+        color: '#4F46E5',
+        marginLeft: 4,
+    },
+    intelligenceHeader: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: Spacing.s,
+        paddingBottom: Spacing.s,
+        borderBottomWidth: 1,
+        borderBottomColor: '#E2E8F0',
+        backgroundColor: Colors.white,
+        elevation: 2,
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 1 },
+        shadowOpacity: 0.08,
+        shadowRadius: 2,
+    },
+    intelligenceBackButton: {
+        padding: Spacing.s,
+        marginRight: 4,
+    },
+    intelligenceHeaderTitleRow: {
+        flex: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+    },
+    intelligenceHeaderTitle: {
+        fontSize: 17,
+        fontWeight: '800',
+        color: Colors.text,
+    },
+    intelligenceHeaderPlusButton: {
+        width: 36,
+        height: 36,
+        borderRadius: 18,
+        backgroundColor: '#EEF2FF',
+        justifyContent: 'center',
+        alignItems: 'center',
+        borderWidth: 1,
+        borderColor: '#E0E7FF',
+        marginRight: Spacing.xs,
+    },
+    inputBar: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: 8,
+        paddingTop: 8,
+        borderTopWidth: 1,
+        borderTopColor: '#F1F5F9',
+        backgroundColor: Colors.white,
+    },
+    inputLeftActions: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        marginRight: 6,
+    },
+    actionCircleButton: {
+        width: 38,
+        height: 38,
+        borderRadius: 19,
+        backgroundColor: '#F1F5F9',
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+    plusActionButton: {
+        backgroundColor: '#EEF2FF',
+        borderWidth: 1,
+        borderColor: '#E0E7FF',
+    },
+    inputContainer: {
+        flex: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: '#F8FAFC',
+        borderWidth: 1.5,
+        borderColor: '#E2E8F0',
+        borderRadius: 22,
+        paddingLeft: 12,
+        paddingRight: 6,
+        minHeight: 40,
+        maxHeight: 100,
+    },
+    input: {
+        flex: 1,
+        fontSize: 15,
+        maxHeight: 90,
+        paddingVertical: 8,
+        color: Colors.text,
+    },
+    quickRepliesToggleButton: {
+        width: 32,
+        height: 32,
+        borderRadius: 16,
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+    quickRepliesToggleButtonActive: {
+        backgroundColor: '#EEF2FF',
+    },
+    sendButton: {
+        width: 38,
+        height: 38,
+        borderRadius: 19,
+        backgroundColor: Colors.primary,
+        justifyContent: 'center',
+        alignItems: 'center',
+        marginLeft: 6,
+    },
+    quickRepliesDrawer: {
+        backgroundColor: Colors.white,
+        borderTopWidth: 1,
+        borderTopColor: '#E2E8F0',
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+    },
+    quickRepliesDrawerHeader: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: 6,
+    },
+    quickRepliesDrawerTitle: {
+        fontSize: 11,
+        fontWeight: '700',
+        color: '#475569',
+        textTransform: 'uppercase',
+        letterSpacing: 0.4,
+    },
+    quickRepliesCloseButton: {
+        padding: 2,
+    },
+    quickRepliesScroll: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingVertical: 2,
+    },
+    quickReplyChip: {
+        backgroundColor: '#F8FAFC',
+        borderWidth: 1,
+        borderColor: '#CBD5E1',
+        borderRadius: 16,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        marginRight: 6,
+    },
+    quickReplyChipText: {
+        fontSize: 12,
+        fontWeight: '600',
+        color: '#334155',
+    },
+    noQuickRepliesText: {
+        fontSize: 12,
+        color: '#94A3B8',
+        fontStyle: 'italic',
+        paddingVertical: 4,
+    },
+    tabDot: {
+        width: 7,
+        height: 7,
+        borderRadius: 3.5,
+        marginLeft: 2,
     },
 });

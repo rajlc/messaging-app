@@ -1,17 +1,18 @@
-import { Controller, Get, Post, Delete, Patch, Body, Param, HttpException, HttpStatus, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Delete, Patch, Body, Param, HttpException, HttpStatus, UseGuards, Request } from '@nestjs/common';
 import { supabaseService } from '../../supabase/supabase.service';
 import { FacebookService } from '../facebook.service';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../../auth/store-user.guard';
 import axios from 'axios';
 
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), StoreUserGuard)
 @Controller('api/pages')
 export class PagesController {
     constructor(private facebookService: FacebookService) { }
 
     @Get()
-    async getPages() {
-        const pages = await supabaseService.getPages();
+    async getPages(@Request() req) {
+        const pages = await supabaseService.getPages(req.user?.store_id);
         return pages.map(p => ({
             ...p,
             isOnline: PagesController.isProfileOnline(p.page_id)
@@ -19,7 +20,7 @@ export class PagesController {
     }
 
     @Post()
-    async addPage(@Body() body: { pageId: string; accessToken?: string; platform?: string; pageName?: string }) {
+    async addPage(@Request() req, @Body() body: { pageId: string; accessToken?: string; platform?: string; pageName?: string }) {
         if (!body.pageId) {
             throw new HttpException('Page ID is required', HttpStatus.BAD_REQUEST);
         }
@@ -85,19 +86,21 @@ export class PagesController {
             platform: platform,
             pageName: pageName,
             pageId: cleanPageId,
-            accessToken: cleanAccessToken || 'none'
+            accessToken: cleanAccessToken || 'none',
+            storeId: req.user?.store_id,
         });
 
         return page;
     }
 
     @Delete(':id')
-    async removePage(@Param('id') id: string) {
-        return await supabaseService.deletePage(id);
+    async removePage(@Request() req, @Param('id') id: string) {
+        return await supabaseService.deletePage(id, req.user?.store_id);
     }
 
     @Patch(':id')
     async updatePage(
+        @Request() req,
         @Param('id') id: string,
         @Body() body: {
             is_ai_enabled?: boolean;
@@ -108,7 +111,7 @@ export class PagesController {
             is_ecommerce_ai_enabled?: boolean;
         }
     ) {
-        return await supabaseService.updatePage(id, body);
+        return await supabaseService.updatePage(id, body, req.user?.store_id);
     }
 
     // In-memory cache for online marketplace profiles (profileId -> lastActiveTimestamp)

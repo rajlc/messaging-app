@@ -1,17 +1,18 @@
-import { Controller, Get, Post, Put, Body, Param, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Put, Body, Param, UseGuards, Request } from '@nestjs/common';
 import { AdsManagementService } from './ads-management.service';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../auth/store-user.guard';
 
 @Controller('api/ads-management')
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), StoreUserGuard)
 export class AdsManagementController {
     constructor(private readonly adsManagementService: AdsManagementService) { }
 
     // Campaigns
     @Get('campaigns')
-    async findAllCampaigns() {
+    async findAllCampaigns(@Request() req) {
         try {
-            const data = await this.adsManagementService.findAllCampaigns();
+            const data = await this.adsManagementService.findAllCampaigns(req.user?.store_id);
             return { success: true, data };
         } catch (error: any) {
             return { success: false, error: error.message };
@@ -19,9 +20,9 @@ export class AdsManagementController {
     }
 
     @Post('campaigns')
-    async createCampaign(@Body() body: any) {
+    async createCampaign(@Request() req, @Body() body: any) {
         try {
-            const data = await this.adsManagementService.createCampaign(body);
+            const data = await this.adsManagementService.createCampaign({ ...body, store_id: req.user?.store_id });
             return { success: true, data };
         } catch (error: any) {
             return { success: false, error: error.message };

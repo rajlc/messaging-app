@@ -21,8 +21,9 @@ import AdsManagementScreen from '../screens/AdsManagementScreen';
 import ProfitManagementScreen from '../screens/ProfitManagementScreen';
 import LogisticFinanceScreen from '../screens/LogisticFinanceScreen';
 import LogisticDetailScreen from '../screens/LogisticDetailScreen';
-import { startCallAssistant } from '../services/CallAssistantService';
+import { syncCallAssistant, handleCallDeepLink } from '../services/CallAssistantService';
 import { useEffect } from 'react';
+import { Linking } from 'react-native';
 
 
 const Stack = createNativeStackNavigator();
@@ -34,7 +35,12 @@ export default function RootNavigator() {
 
     useEffect(() => {
         if (user && isAdminOrEditor) {
-            startCallAssistant();
+            syncCallAssistant();
+            // App opened (cold start) from the post-call "Add Order" notification
+            Linking.getInitialURL().then(handleCallDeepLink).catch(() => { });
+            // App already running in background
+            const sub = Linking.addEventListener('url', ({ url }) => { handleCallDeepLink(url); });
+            return () => sub.remove();
         }
     }, [user, isAdminOrEditor]);
 

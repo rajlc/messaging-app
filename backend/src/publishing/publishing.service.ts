@@ -82,19 +82,25 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
     }
 
     /**
-     * Get all posts with their targets
+     * Get all posts with their targets (scoped to storeId)
      */
-    async getPosts() {
+    async getPosts(storeId?: string) {
         // Eagerly trigger check on fetch as well
         this.checkAndPublishScheduledPosts().catch(() => {});
 
-        const { data: posts, error } = await this.supabase
+        let query = this.supabase
             .from('social_posts')
             .select(`
                 *,
                 targets:social_post_targets(*)
             `)
             .order('created_at', { ascending: false });
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data: posts, error } = await query;
 
         if (error) {
             this.logger.error('[PublishingService] Error fetching posts:', error.message);
@@ -106,17 +112,22 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
     }
 
     /**
-     * Get a single post by ID
+     * Get a single post by ID (scoped to storeId)
      */
-    async getPostById(id: string) {
-        const { data: post, error } = await this.supabase
+    async getPostById(id: string, storeId?: string) {
+        let query = this.supabase
             .from('social_posts')
             .select(`
                 *,
                 targets:social_post_targets(*)
             `)
-            .eq('id', id)
-            .single();
+            .eq('id', id);
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data: post, error } = await query.single();
 
         if (error || !post) {
             throw new NotFoundException(`Post with ID ${id} not found`);

@@ -1,15 +1,17 @@
 import { Controller, Post, Get, Body, UseGuards, Request, UnauthorizedException, Query, Patch, Delete, Param, ForbiddenException } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../auth/store-user.guard';
 import { SettlementsService } from './settlements.service';
 
+@UseGuards(AuthGuard('jwt'), StoreUserGuard)
 @Controller('api/settlements')
 export class SettlementsController {
     constructor(private readonly settlementsService: SettlementsService) {}
 
     @UseGuards(AuthGuard('jwt'))
     @Get('riders')
-    async getRiders() {
-        return this.settlementsService.getRiders();
+    async getRiders(@Request() req) {
+        return this.settlementsService.getRiders(req.user?.store_id);
     }
 
     @UseGuards(AuthGuard('jwt'))
@@ -20,7 +22,7 @@ export class SettlementsController {
             throw new UnauthorizedException('Admin or Editor access required');
         }
         const actorName = req.user.full_name || req.user.email;
-        return this.settlementsService.createSettlement(body.riderId, body.amount, body.date, actorName);
+        return this.settlementsService.createSettlement(body.riderId, body.amount, body.date, actorName, req.user?.store_id);
     }
 
     @UseGuards(AuthGuard('jwt'))
@@ -54,8 +56,8 @@ export class SettlementsController {
 
     @UseGuards(AuthGuard('jwt'))
     @Get()
-    async getAllSettlements() {
-        return this.settlementsService.getAllSettlements();
+    async getAllSettlements(@Request() req) {
+        return this.settlementsService.getAllSettlements(req.user?.store_id);
     }
 
     @UseGuards(AuthGuard('jwt'))

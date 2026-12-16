@@ -1,19 +1,20 @@
 import { Controller, Post, Get, Put, Body, Query, Param, UseGuards, Request, UnauthorizedException } from '@nestjs/common';
 import { OrdersService } from './orders.service';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../auth/store-user.guard';
 
 @Controller('api/orders')
 export class OrdersController {
     constructor(private readonly ordersService: OrdersService) { }
 
-    @UseGuards(AuthGuard('jwt'))
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Post()
     async createOrder(@Request() req, @Body() orderData: any) {
-        // Add user metadata to order  
+        // Add user & store metadata to order  
         const enrichedData = {
             ...orderData,
-            created_by: req.user.full_name || req.user.email
+            created_by: req.user.full_name || req.user.email,
+            store_id: req.user.store_id,
         };
         return this.ordersService.createExternalOrder(enrichedData);
     }
@@ -45,7 +46,7 @@ export class OrdersController {
         return this.ordersService.updateEcommerceOrder(orderNumber, orderData);
     }
 
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Get()
     async getOrders(
         @Request() req,
@@ -65,25 +66,25 @@ export class OrdersController {
 
 
 
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Put(':id')
     async updateOrder(@Request() req, @Param('id') id: string, @Body() orderData: any) {
         return this.ordersService.updateOrder(id, orderData, req.user);
     }
 
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Post('test-message')
     async testMessage(@Body() body: { orderId: string; status: string }) {
         return this.ordersService.testAutoMessage(body.orderId, body.status);
     }
 
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Get('inventory-products')
     async getInventoryProducts(@Query('search') search?: string) {
         return this.ordersService.getInventoryProducts(search);
     }
 
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Get(':id')
     async getOrderById(@Request() req, @Param('id') id: string) {
         return this.ordersService.getOrderById(id, req.user);
@@ -139,7 +140,7 @@ export class OrdersController {
             throw new UnauthorizedException('Admin or Editor access required');
         }
         
-        const orders = await this.ordersService.getAdminDeliveryOrders();
+        const orders = await this.ordersService.getAdminDeliveryOrders(req.user?.store_id);
         console.log(`[Admin Delivery List] Found ${orders.length} orders`);
         return orders;
     }

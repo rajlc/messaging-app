@@ -5,23 +5,53 @@ import * as XLSX from 'xlsx';
 @Injectable()
 export class SettingsService {
 
-    async getSetting(key: string): Promise<string | null> {
-        const { data, error } = await supabaseService.getSupabaseClient()
+    async getSetting(key: string, storeId?: string): Promise<string | null> {
+        let query = supabaseService.getSupabaseClient()
             .from('settings')
             .select('value')
-            .eq('key', key)
-            .single();
+            .eq('key', key);
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data, error } = await query.limit(1).maybeSingle();
 
         if (error) return null;
         return data?.value || null;
     }
 
-    async setSetting(key: string, value: string) {
-        const { data, error } = await supabaseService.getSupabaseClient()
+    async setSetting(key: string, value: string, storeId?: string) {
+        const client = supabaseService.getSupabaseClient();
+        let existingQuery = client
             .from('settings')
-            .upsert({
+            .select('key')
+            .eq('key', key);
+
+        if (storeId) {
+            existingQuery = existingQuery.eq('store_id', storeId);
+        }
+
+        const { data: existing } = await existingQuery.limit(1).maybeSingle();
+
+        if (existing) {
+            let updateQuery = client
+                .from('settings')
+                .update({ value, updated_at: new Date().toISOString() })
+                .eq('key', key);
+            if (storeId) updateQuery = updateQuery.eq('store_id', storeId);
+
+            const { data, error } = await updateQuery.select().single();
+            if (error) throw error;
+            return data;
+        }
+
+        const { data, error } = await client
+            .from('settings')
+            .insert({
                 key,
                 value,
+                ...(storeId ? { store_id: storeId } : {}),
                 updated_at: new Date().toISOString()
             })
             .select()
@@ -31,46 +61,81 @@ export class SettingsService {
         return data;
     }
 
-    async getAllSettings() {
-        const { data, error } = await supabaseService.getSupabaseClient()
+    async getAllSettings(storeId?: string) {
+        let query = supabaseService.getSupabaseClient()
             .from('settings')
             .select('*');
 
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data, error } = await query;
+
         if (error) throw error;
-        return data.reduce((acc, curr) => {
+        return (data || []).reduce((acc, curr) => {
             acc[curr.key] = curr.value;
             return acc;
-            }, {});
+        }, {});
     }
 
     // --- Courier Settings ---
 
-    async getCourierSettings(provider: string) {
-        const { data, error } = await supabaseService.getSupabaseClient()
+    async getCourierSettings(provider: string, storeId?: string) {
+        let query = supabaseService.getSupabaseClient()
             .from('courier_api_settings')
             .select('*')
-            .eq('provider', provider)
-            .single();
+            .eq('provider', provider);
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data, error } = await query.limit(1).maybeSingle();
 
         if (error) return null;
         return data;
     }
 
-    async saveCourierSettings(payload: any) {
+    async saveCourierSettings(payload: any, storeId?: string) {
         // Ensure provider exists
         if (!payload.provider) throw new Error('Provider is required');
+        const client = supabaseService.getSupabaseClient();
 
-        const { data, error } = await supabaseService.getSupabaseClient()
+        let existingQuery = client
             .from('courier_api_settings')
-            .upsert({
-                provider: payload.provider,
-                base_url: payload.base_url || '',
-                client_id: payload.client_id || '',
-                client_secret: payload.client_secret || '',
-                username: payload.username || '',
-                password: payload.password || '',
-                updated_at: new Date().toISOString()
-            }, { onConflict: 'provider' })
+            .select('id')
+            .eq('provider', payload.provider);
+        if (storeId) {
+            existingQuery = existingQuery.eq('store_id', storeId);
+        }
+        const { data: existing } = await existingQuery.limit(1).maybeSingle();
+
+        const rowPayload: any = {
+            provider: payload.provider,
+            base_url: payload.base_url || '',
+            client_id: payload.client_id || '',
+            client_secret: payload.client_secret || '',
+            username: payload.username || '',
+            password: payload.password || '',
+            updated_at: new Date().toISOString(),
+            ...(storeId ? { store_id: storeId } : {}),
+        };
+
+        if (existing) {
+            const { data, error } = await client
+                .from('courier_api_settings')
+                .update(rowPayload)
+                .eq('id', existing.id)
+                .select()
+                .single();
+            if (error) throw error;
+            return data;
+        }
+
+        const { data, error } = await client
+            .from('courier_api_settings')
+            .insert(rowPayload)
             .select()
             .single();
 

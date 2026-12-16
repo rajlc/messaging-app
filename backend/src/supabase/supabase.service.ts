@@ -30,6 +30,21 @@ export class SupabaseService {
     }
 
     /**
+     * Resolve store_id from a page_id when not explicitly provided (e.g. incoming webhooks)
+     */
+    async resolveStoreIdByPageId(pageId?: string): Promise<string | null> {
+        if (!pageId) return null;
+        const { data } = await this.getClient()
+            .from('pages')
+            .select('store_id')
+            .eq('page_id', pageId)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+        return data?.store_id || null;
+    }
+
+    /**
      * Get or create a conversation
      */
     async getOrCreateConversation(data: {
@@ -43,13 +58,21 @@ export class SupabaseService {
         productPrice?: string;
         referralSource?: string;  // e.g. 'POST', 'ADS', 'PAGE', 'SHORTLINK'
         referralPostId?: string;  // Facebook Post ID or Ad ID
+        storeId?: string;
     }) {
-        // Check if conversation exists by customer_id (since customer_id is a unique key)
-        const { data: existing, error: fetchError } = await this.getClient()
+        const resolvedStoreId = data.storeId || await this.resolveStoreIdByPageId(data.pageId);
+
+        // Check if conversation exists by customer_id (and store_id when known)
+        let fetchQuery = this.getClient()
             .from('conversations')
             .select('*')
-            .eq('customer_id', data.customerId)
-            .single();
+            .eq('customer_id', data.customerId);
+
+        if (resolvedStoreId) {
+            fetchQuery = fetchQuery.eq('store_id', resolvedStoreId);
+        }
+
+        const { data: existing } = await fetchQuery.limit(1).maybeSingle();
 
         if (existing) {
             // Update customer name/metadata if provided and different
@@ -123,7 +146,8 @@ export class SupabaseService {
             page_id: data.pageId,
             page_name: data.pageName,
             customer_profile_pic: data.customerProfilePic,
-            has_phone_number: data.customerName ? this.hasPhoneNumber(data.customerName) : false
+            has_phone_number: data.customerName ? this.hasPhoneNumber(data.customerName) : false,
+            ...(resolvedStoreId ? { store_id: resolvedStoreId } : {}),
         };
 
         if (data.productName) insertData.product_name = data.productName;
@@ -176,7 +200,9 @@ export class SupabaseService {
         replyToText?: string;
         replyToSender?: string;
         metadata?: any;
+        storeId?: string;
     }) {
+        const resolvedStoreId = data.storeId || await this.resolveStoreIdByPageId(data.pageId);
         // Deduplication 1: Check if message with same messageId already exists
         if (data.messageId) {
             const { data: existingRows } = await this.getClient()
@@ -232,6 +258,7 @@ export class SupabaseService {
                 reply_to_text: data.replyToText,
                 reply_to_sender: data.replyToSender,
                 metadata: data.metadata || {},
+                ...(resolvedStoreId ? { store_id: resolvedStoreId } : {}),
             }, {
                 onConflict: 'message_id',
                 ignoreDuplicates: true // Keep the first one (usually the one with metadata from webapp)
@@ -255,11 +282,20 @@ export class SupabaseService {
                 last_msg: data.text
             });
 
-        if (!updateError && isCustomer && this.hasPhoneNumber(data.text)) {
-            await this.getClient()
-                .from('conversations')
-                .update({ has_phone_number: true })
-                .eq('id', data.conversationId);
+        if (!updateError) {
+            const extraUpdates: any = {};
+            if (!isCustomer) {
+                extraUpdates.unread_count = 0;
+            }
+            if (isCustomer && this.hasPhoneNumber(data.text)) {
+                extraUpdates.has_phone_number = true;
+            }
+            if (Object.keys(extraUpdates).length > 0) {
+                await this.getClient()
+                    .from('conversations')
+                    .update(extraUpdates)
+                    .eq('id', data.conversationId);
+            }
         }
 
         // Fallback if RPC doesn't exist yet or fails - just update metadata
@@ -270,6 +306,10 @@ export class SupabaseService {
                 last_message_at: new Date().toISOString(),
                 updated_at: new Date().toISOString(),
             };
+
+            if (!isCustomer) {
+                updates.unread_count = 0;
+            }
 
             // Track phone number if incoming
             if (data.sender === 'customer' && this.hasPhoneNumber(data.text)) {
@@ -311,13 +351,18 @@ export class SupabaseService {
     }
 
     /**
-     * Get all conversations (sorted by last message)
+     * Get all conversations (sorted by last message), strictly scoped to user's store
      */
     async getConversations(limit = 1000, offset = 0, customerId?: string, user?: any) {
         let query = this.getClient()
             .from('conversations')
             .select('*')
             .order('last_message_at', { ascending: false });
+
+        // Strict Multi-Tenant Store Isolation
+        if (user?.store_id) {
+            query = query.eq('store_id', user.store_id);
+        }
 
         if (customerId) {
             query = query.eq('customer_id', customerId);
@@ -359,12 +404,18 @@ export class SupabaseService {
         let orderCounts: Record<string, number> = {};
 
         if (customerIds.length > 0) {
-            // Get all orders for these customers to count them and find latest
-            const { data: ordersData } = await this.getClient()
+            // Get all orders for these customers (scoped to store) to count them and find latest
+            let ordersQuery = this.getClient()
                 .from('orders')
                 .select('customer_id, order_status, order_number, created_at')
                 .in('customer_id', customerIds)
                 .order('created_at', { ascending: false });
+
+            if (user?.store_id) {
+                ordersQuery = ordersQuery.eq('store_id', user.store_id);
+            }
+
+            const { data: ordersData } = await ordersQuery;
 
             allOrders = ordersData || [];
 
@@ -401,9 +452,19 @@ export class SupabaseService {
     }
 
     /**
-     * Get messages for a conversation
+     * Get messages for a conversation (verifies store ownership if storeId is provided)
      */
-    async getMessages(conversationId: string, limit = 10000, offset = 0) {
+    async getMessages(conversationId: string, limit = 10000, offset = 0, storeId?: string) {
+        if (storeId) {
+            const { data: conv } = await this.getClient()
+                .from('conversations')
+                .select('id')
+                .eq('id', conversationId)
+                .eq('store_id', storeId)
+                .maybeSingle();
+            if (!conv) return [];
+        }
+
         const { data, error } = await this.getClient()
             .from('messages')
             .select('*')
@@ -439,13 +500,19 @@ export class SupabaseService {
     }
 
     /**
-     * Get all connected pages
+     * Get connected pages (scoped to storeId when provided)
      */
-    async getPages() {
-        const { data, error } = await this.getClient()
+    async getPages(storeId?: string) {
+        let query = this.getClient()
             .from('pages')
             .select('*')
             .order('created_at', { ascending: false });
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data, error } = await query;
 
         if (error) {
             console.error('Error fetching pages:', error);
@@ -454,10 +521,14 @@ export class SupabaseService {
 
         // Merge page-level ecommerce AI settings if stored in settings table
         try {
-            const { data: settings } = await this.getClient()
+            let settingsQuery = this.getClient()
                 .from('settings')
                 .select('key, value')
                 .like('key', 'page_ecommerce_ai_%');
+            if (storeId) {
+                settingsQuery = settingsQuery.eq('store_id', storeId);
+            }
+            const { data: settings } = await settingsQuery;
 
             if (settings && settings.length > 0 && Array.isArray(data)) {
                 const map = new Map<string, boolean>();
@@ -480,19 +551,26 @@ export class SupabaseService {
     }
 
     /**
-     * Add a new page
+     * Add a new page (scoped to storeId)
      */
     async createPage(data: {
         platform: string;
         pageName: string;
         pageId: string;
         accessToken: string;
+        storeId?: string;
     }) {
-        // Check if page already exists by page_id
-        const { data: existing } = await this.getClient()
+        // Check if page already exists by page_id within the same store
+        let existingQuery = this.getClient()
             .from('pages')
             .select('id')
-            .eq('page_id', data.pageId)
+            .eq('page_id', data.pageId);
+
+        if (data.storeId) {
+            existingQuery = existingQuery.eq('store_id', data.storeId);
+        }
+
+        const { data: existing } = await existingQuery
             .order('created_at', { ascending: false })
             .limit(1)
             .maybeSingle();
@@ -504,7 +582,8 @@ export class SupabaseService {
                     platform: data.platform,
                     page_name: data.pageName,
                     access_token: data.accessToken,
-                    is_active: true
+                    is_active: true,
+                    ...(data.storeId ? { store_id: data.storeId } : {}),
                 })
                 .eq('id', existing.id)
                 .select()
@@ -524,7 +603,8 @@ export class SupabaseService {
                 page_name: data.pageName,
                 page_id: data.pageId,
                 access_token: data.accessToken,
-                is_active: true
+                is_active: true,
+                ...(data.storeId ? { store_id: data.storeId } : {}),
             })
             .select()
             .single();
@@ -538,13 +618,19 @@ export class SupabaseService {
     }
 
     /**
-     * Delete a page
+     * Delete a page (scoped to storeId)
      */
-    async deletePage(id: string) {
-        const { error } = await this.getClient()
+    async deletePage(id: string, storeId?: string) {
+        let query = this.getClient()
             .from('pages')
             .delete()
             .eq('id', id);
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { error } = await query;
 
         if (error) {
             console.error('Error deleting page:', error);
@@ -555,7 +641,7 @@ export class SupabaseService {
     }
 
     /**
-     * Update a page
+     * Update a page (scoped to storeId)
      */
     async updatePage(id: string, data: {
         is_ai_enabled?: boolean;
@@ -564,12 +650,17 @@ export class SupabaseService {
         ai_max_message_count?: number;
         ai_cutoff_time_minutes?: number;
         is_ecommerce_ai_enabled?: boolean;
-    }) {
+    }, storeId?: string) {
         // Persist ecommerce AI setting reliably in settings table
         if (data.is_ecommerce_ai_enabled !== undefined) {
             try {
                 await this.getClient().from('settings').upsert([
-                    { key: `page_ecommerce_ai_${id}`, value: String(data.is_ecommerce_ai_enabled), updated_at: new Date().toISOString() }
+                    {
+                        key: `page_ecommerce_ai_${id}`,
+                        value: String(data.is_ecommerce_ai_enabled),
+                        ...(storeId ? { store_id: storeId } : {}),
+                        updated_at: new Date().toISOString()
+                    }
                 ]);
             } catch (err: any) {
                 console.warn('[Supabase] Could not persist page_ecommerce_ai setting:', err.message);
@@ -582,21 +673,22 @@ export class SupabaseService {
         };
 
         // Try update with is_ecommerce_ai_enabled column; fallback if column does not exist yet on DB table
-        let res = await this.getClient()
+        let q1 = this.getClient()
             .from('pages')
             .update(updatePayload)
-            .eq('id', id)
-            .select()
-            .single();
+            .eq('id', id);
+        if (storeId) q1 = q1.eq('store_id', storeId);
+
+        let res = await q1.select().single();
 
         if (res.error && res.error.message?.includes('is_ecommerce_ai_enabled')) {
             delete updatePayload.is_ecommerce_ai_enabled;
-            res = await this.getClient()
+            let q2 = this.getClient()
                 .from('pages')
                 .update(updatePayload)
-                .eq('id', id)
-                .select()
-                .single();
+                .eq('id', id);
+            if (storeId) q2 = q2.eq('store_id', storeId);
+            res = await q2.select().single();
         }
 
         if (res.error) {

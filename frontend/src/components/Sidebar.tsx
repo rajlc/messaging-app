@@ -207,6 +207,17 @@ export default function Sidebar({ activeView = 'messages' }: SidebarProps) {
                 )}
             </div>
 
+            {/* Shop & Supermarket IMS Section */}
+            <div style={{ padding: '14px 16px 6px', fontSize: '10px', fontWeight: 600, letterSpacing: '0.8px', textTransform: 'uppercase', fontFamily: "'Inter', sans-serif", whiteSpace: 'nowrap' }}
+                className="text-slate-400 dark:text-slate-600"
+            >
+                Shop & Supermarket
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', padding: '0 10px' }}>
+                <NavButton label="Shop Inventory" icon={<Store size={18} />} active={activeView === 'shop-inventory'} onClick={() => navigateTo('shop-inventory')} />
+                <NavButton label="POS Billing" icon={<ShoppingBag size={18} />} active={activeView === 'shop-pos'} onClick={() => navigateTo('shop-pos')} />
+            </div>
+
             {/* INV Merge Section Header */}
             <div style={{ padding: '14px 16px 6px', fontSize: '10px', fontWeight: 600, letterSpacing: '0.8px', textTransform: 'uppercase', fontFamily: "'Inter', sans-serif", whiteSpace: 'nowrap' }}
                 className="text-slate-400 dark:text-slate-600"

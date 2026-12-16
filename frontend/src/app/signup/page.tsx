@@ -2,10 +2,11 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
-import { User, Phone, Mail, Lock, Loader2, AlertCircle, CheckCircle } from 'lucide-react';
+import { User, Phone, Mail, Lock, Store, Loader2, AlertCircle, CheckCircle } from 'lucide-react';
 
 export default function SignupPage() {
     const [formData, setFormData] = useState({
+        storeName: '',
         fullName: '',
         phone: '',
         email: '',
@@ -14,12 +15,19 @@ export default function SignupPage() {
     });
     const [error, setError] = useState('');
     const [success, setSuccess] = useState('');
+    const [generatedStoreCode, setGeneratedStoreCode] = useState('');
     const [isLoading, setIsLoading] = useState(false);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         setError('');
         setSuccess('');
+        setGeneratedStoreCode('');
+
+        if (!formData.storeName.trim()) {
+            setError('Store Name is required');
+            return;
+        }
 
         if (formData.password !== formData.rePassword) {
             setError('Passwords do not match');
@@ -41,8 +49,9 @@ export default function SignupPage() {
                 throw new Error(data.message || 'Signup failed');
             }
 
-            setSuccess(data.message || 'Account created successfully!');
-            setFormData({ fullName: '', phone: '', email: '', password: '', rePassword: '' });
+            setGeneratedStoreCode(data.store?.store_code || '');
+            setSuccess(data.message || 'Vendor store registered! Please wait for Superadmin approval.');
+            setFormData({ storeName: '', fullName: '', phone: '', email: '', password: '', rePassword: '' });
         } catch (err: any) {
             setError(err.message);
         } finally {
@@ -56,9 +65,9 @@ export default function SignupPage() {
                 <div className="p-8">
                     <div className="text-center mb-8">
                         <h1 className="text-3xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-indigo-600 to-purple-600">
-                            Create Account
+                            Register Your Store
                         </h1>
-                        <p className="text-slate-500 mt-2">Join our platform today</p>
+                        <p className="text-slate-500 mt-2">Create a new vendor account (Superadmin approval required)</p>
                     </div>
 
                     {success ? (
@@ -66,8 +75,14 @@ export default function SignupPage() {
                             <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4">
                                 <CheckCircle className="w-8 h-8 text-green-600" />
                             </div>
-                            <h3 className="text-xl font-semibold text-slate-800">Registration Successful!</h3>
-                            <p className="text-slate-600">{success}</p>
+                            <h3 className="text-xl font-semibold text-slate-800">Registration Submitted!</h3>
+                            {generatedStoreCode && (
+                                <div className="inline-block px-4 py-2 bg-indigo-50 border border-indigo-200 rounded-xl">
+                                    <span className="text-xs uppercase tracking-wider text-indigo-500 font-semibold block">Auto-Generated Store ID</span>
+                                    <span className="text-lg font-mono font-bold text-indigo-700">{generatedStoreCode}</span>
+                                </div>
+                            )}
+                            <p className="text-slate-600 text-sm">{success}</p>
                             <div className="pt-4">
                                 <Link href="/login" className="inline-block px-6 py-3 bg-purple-600 text-white rounded-xl hover:bg-purple-700 transition">
                                     Back to Login
@@ -78,10 +93,25 @@ export default function SignupPage() {
                         <form onSubmit={handleSubmit} className="space-y-5">
                             {error && (
                                 <div className="bg-red-50 text-red-600 text-sm p-4 rounded-lg flex items-center gap-2 border border-red-100">
-                                    <AlertCircle className="w-4 h-4" />
+                                    <AlertCircle className="w-4 h-4 flex-shrink-0" />
                                     {error}
                                 </div>
                             )}
+
+                            <div className="space-y-1">
+                                <label className="text-xs font-medium text-slate-700 ml-1 uppercase">Store Name</label>
+                                <div className="relative group">
+                                    <Store className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-purple-500 transition-colors" />
+                                    <input
+                                        type="text"
+                                        className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500/20 focus:border-purple-500 transition-all text-sm text-slate-900 placeholder-slate-400"
+                                        placeholder="e.g. Bagmati Traders"
+                                        value={formData.storeName}
+                                        onChange={e => setFormData({ ...formData, storeName: e.target.value })}
+                                        required
+                                    />
+                                </div>
+                            </div>
 
                             <div className="grid grid-cols-2 gap-4">
                                 <div className="space-y-1">

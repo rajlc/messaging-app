@@ -320,7 +320,8 @@ export class OrdersService {
                 package_description: orderData.package_description,
                 order_type: orderData.order_type || 'Ads',
                 payment_status: orderData.payment_status || 'COD',
-                prepayment_amount: orderData.prepayment_amount || 0
+                prepayment_amount: orderData.prepayment_amount || 0,
+                ...(orderData.store_id ? { store_id: orderData.store_id } : {}),
             })
             .select()
             .single();
@@ -376,6 +377,11 @@ export class OrdersService {
         let query = supabaseService.getSupabaseClient()
             .from('orders')
             .select('*');
+
+        // Strict Multi-Tenant Store Isolation
+        if (user?.store_id) {
+            query = query.eq('store_id', user.store_id);
+        }
 
         // Apply filtering based on user role
         if (user && user.role === 'rider') {
@@ -485,6 +491,10 @@ export class OrdersService {
             .select('*')
             .eq('customer_id', customerId);
 
+        if (user?.store_id) {
+            query = query.eq('store_id', user.store_id);
+        }
+
         // Apply same filtering as getAllOrders
         if (user && user.role === 'user') {
             let freshUser = user;
@@ -552,11 +562,16 @@ export class OrdersService {
     }
 
     async getOrderById(id: string, user?: any) {
-        const { data, error } = await supabaseService.getSupabaseClient()
+        let query = supabaseService.getSupabaseClient()
             .from('orders')
             .select('*')
-            .eq('id', id)
-            .single();
+            .eq('id', id);
+
+        if (user?.store_id) {
+            query = query.eq('store_id', user.store_id);
+        }
+
+        const { data, error } = await query.single();
 
         if (error) {
             this.logger.error(`Failed to fetch order ${id}: ${error.message}`);
@@ -1359,9 +1374,9 @@ export class OrdersService {
         }
     }
 
-    async getAdminDeliveryOrders() {
+    async getAdminDeliveryOrders(storeId?: string) {
         try {
-            const { data, error } = await supabaseService.getSupabaseClient()
+            let query = supabaseService.getSupabaseClient()
                 .from('orders')
                 .select(`
                     *,
@@ -1371,6 +1386,12 @@ export class OrdersService {
                 `)
                 .eq('courier_provider', 'self')
                 .order('updated_at', { ascending: false });
+
+            if (storeId) {
+                query = query.eq('store_id', storeId);
+            }
+
+            const { data, error } = await query;
 
             if (error) throw error;
             return data;

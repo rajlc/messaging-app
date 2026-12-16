@@ -101,6 +101,12 @@ const OrderViewScreen = ({ route, navigation }: any) => {
     const statusStyle = getStatusStyle(order.order_status);
     const items: any[] = order.items || [];
     const subtotal = items.reduce((s: number, i: any) => s + (i.qty * i.amount), 0);
+    const deliveryCharge = parseFloat(order.delivery_charge) || 0;
+    const prepaymentAmount = parseFloat(order.prepayment_amount) || 0;
+    const hasPrepayment = order.payment_status === 'Prepayment' || prepaymentAmount > 0;
+    const displayTotal = order.total_amount !== undefined && order.total_amount !== null
+        ? Number(order.total_amount)
+        : Math.max(0, subtotal + deliveryCharge - prepaymentAmount);
     const history: any[] = order.order_status_history || [];
 
     const courierLabel = (p: string) => {
@@ -189,6 +195,28 @@ const OrderViewScreen = ({ route, navigation }: any) => {
                             <Text style={styles.fieldValue}>{order.package_description}</Text>
                         </View>
                     ) : null}
+
+                    {(order.payment_status || hasPrepayment) && (
+                        <View style={{ marginTop: 14 }}>
+                            <Text style={styles.fieldLabel}>PAYMENT DETAILS</Text>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: order.payment_status === 'Prepayment' ? '#F0FDF4' : '#F8FAFC', padding: 10, borderRadius: 8, borderWidth: 1, borderColor: order.payment_status === 'Prepayment' ? '#BBF7D0' : '#E2E8F0', marginTop: 4 }}>
+                                <View>
+                                    <Text style={{ fontSize: 11, color: Colors.textSecondary, textTransform: 'uppercase', fontWeight: '600' }}>Payment Mode</Text>
+                                    <Text style={{ fontSize: 14, fontWeight: '700', color: order.payment_status === 'Prepayment' ? '#166534' : Colors.text, marginTop: 2 }}>
+                                        {order.payment_status || 'COD'}
+                                    </Text>
+                                </View>
+                                {order.payment_status === 'Prepayment' && (
+                                    <View style={{ alignItems: 'flex-end' }}>
+                                        <Text style={{ fontSize: 11, color: '#166534', textTransform: 'uppercase', fontWeight: '600' }}>Prepayment Amount</Text>
+                                        <Text style={{ fontSize: 15, fontWeight: '800', color: '#16a34a', marginTop: 2 }}>
+                                            Rs. {prepaymentAmount.toLocaleString()}
+                                        </Text>
+                                    </View>
+                                )}
+                            </View>
+                        </View>
+                    )}
 
                     {(order.courier_delivery_fee > 0) && (
                         <View style={{ marginTop: 14 }}>
@@ -341,12 +369,20 @@ const OrderViewScreen = ({ route, navigation }: any) => {
                         </View>
                         <View style={styles.totalRow}>
                             <Text style={styles.totalLabel}>Delivery Charge</Text>
-                            <Text style={styles.totalValue}>Rs. {order.delivery_charge || 0}</Text>
+                            <Text style={styles.totalValue}>Rs. {deliveryCharge.toLocaleString()}</Text>
                         </View>
+                        {hasPrepayment && (
+                            <View style={styles.totalRow}>
+                                <Text style={[styles.totalLabel, { color: '#16a34a', fontWeight: '600' }]}>Prepayment</Text>
+                                <Text style={[styles.totalValue, { color: '#16a34a', fontWeight: '700' }]}>
+                                    Rs. {prepaymentAmount.toLocaleString()}
+                                </Text>
+                            </View>
+                        )}
                         <View style={[styles.totalRow, styles.grandTotalRow]}>
-                            <Text style={styles.grandTotalLabel}>Total</Text>
+                            <Text style={styles.grandTotalLabel}>Total Amount</Text>
                             <Text style={styles.grandTotalValue}>
-                                Rs. {(order.total_amount || 0).toLocaleString()}
+                                Rs. {displayTotal.toLocaleString()}
                             </Text>
                         </View>
                     </View>

@@ -14,7 +14,7 @@ import {
     KeyboardAvoidingView
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ChevronLeft, User, Phone, MapPin, Trash2, Search, X, Plus, Truck, ChevronDown, Check } from 'lucide-react-native';
+import { ChevronLeft, User, Phone, MapPin, Trash2, Search, X, Plus, Truck, ChevronDown, Check, CreditCard } from 'lucide-react-native';
 import { Colors, Spacing, Radius } from '../theme/theme';
 import { supabase } from '../api/supabase';
 import { useAuth } from '../context/AuthContext';
@@ -85,6 +85,11 @@ const OrderDetailsScreen = ({ route, navigation }: any) => {
     const [orderType, setOrderType] = useState('Ads');
     const [orderTypeModalVisible, setOrderTypeModalVisible] = useState(false);
 
+    // Payment Status State
+    const [paymentStatus, setPaymentStatus] = useState<'COD' | 'Prepayment'>('COD');
+    const [prepaymentAmount, setPrepaymentAmount] = useState('0');
+    const [paymentStatusModalVisible, setPaymentStatusModalVisible] = useState(false);
+
 
     // Modals
     const [providerModalVisible, setProviderModalVisible] = useState(false);
@@ -125,8 +130,10 @@ const OrderDetailsScreen = ({ route, navigation }: any) => {
     }, [citySearchQuery, cities]);
 
     // Recalculate Totals
-    const itemsTotal = items.reduce((sum, item) => sum + (item.qty * item.amount), 0);
-    const totalAmount = itemsTotal + (parseFloat(deliveryCharge) || 0);
+    const itemsTotal = items.reduce((sum, item) => sum + ((item.qty || 0) * (item.amount || 0)), 0);
+    const delivery = parseFloat(deliveryCharge) || 0;
+    const currentPrepayment = paymentStatus === 'Prepayment' ? (parseFloat(prepaymentAmount) || 0) : 0;
+    const totalAmount = Math.max(0, itemsTotal + delivery - currentPrepayment);
 
 
 
@@ -186,6 +193,8 @@ const OrderDetailsScreen = ({ route, navigation }: any) => {
                 setAddress(data.address || '');
                 setItems(data.items || []);
                 setDeliveryCharge(String(data.delivery_charge || 0));
+                setPaymentStatus(data.payment_status || 'COD');
+                setPrepaymentAmount(String(data.prepayment_amount || 0));
                 setCourierProvider('');
 
                 // Auto-confirm logic
@@ -534,9 +543,11 @@ const OrderDetailsScreen = ({ route, navigation }: any) => {
 
         setSubmitting(true);
         try {
-            // Recalculate total
-            const itemsTotal = items.reduce((sum, item) => sum + (item.qty * item.amount), 0);
-            const finalTotal = itemsTotal + (parseFloat(deliveryCharge) || 0);
+            // Recalculate total with prepayment deduction
+            const itemsTotal = items.reduce((sum, item) => sum + ((item.qty || 0) * (item.amount || 0)), 0);
+            const delivery = parseFloat(deliveryCharge) || 0;
+            const currentPrepayment = paymentStatus === 'Prepayment' ? (parseFloat(prepaymentAmount) || 0) : 0;
+            const finalTotal = Math.max(0, itemsTotal + delivery - currentPrepayment);
 
             const payload = {
                 ...order,
@@ -545,7 +556,9 @@ const OrderDetailsScreen = ({ route, navigation }: any) => {
                 alternative_phone: altPhone,
                 address: address,
                 items: items,
-                delivery_charge: parseFloat(deliveryCharge) || 0,
+                delivery_charge: delivery,
+                payment_status: paymentStatus,
+                prepayment_amount: paymentStatus === 'Prepayment' ? currentPrepayment : 0,
                 total_amount: finalTotal,
                 order_status: orderStatus,
                 courier_provider: courierProvider,
@@ -807,6 +820,43 @@ const OrderDetailsScreen = ({ route, navigation }: any) => {
                         </View>
                     </View>
 
+                    {/* Payment Status & Prepayment Amount */}
+                    <View style={[styles.row, { marginBottom: 20, flexDirection: 'row' }]}>
+                        <View style={{ flex: 1, marginRight: paymentStatus === 'Prepayment' ? 8 : 0 }}>
+                            <Text style={styles.label}>Payment Status</Text>
+                            <TouchableOpacity
+                                style={[styles.dropdownButton, !isEditing && styles.disabledButton]}
+                                onPress={() => setPaymentStatusModalVisible(true)}
+                                disabled={!isEditing}
+                            >
+                                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                                    {paymentStatus === 'Prepayment' && <CreditCard size={16} color={Colors.primary} style={{ marginRight: 6 }} />}
+                                    <Text style={[styles.input, paymentStatus === 'Prepayment' && { color: Colors.primary, fontWeight: '700' }]}>
+                                        {paymentStatus === 'Prepayment' ? 'Prepayment' : 'Cash on Delivery (COD)'}
+                                    </Text>
+                                </View>
+                                {isEditing && <ChevronDown size={18} color={Colors.textSecondary} />}
+                            </TouchableOpacity>
+                        </View>
+                        {paymentStatus === 'Prepayment' && (
+                            <View style={{ flex: 1 }}>
+                                <Text style={styles.label}>Prepayment Amount <Text style={{ color: '#EF4444' }}>*</Text></Text>
+                                <View style={[styles.inputContainer, { borderColor: '#818CF8', backgroundColor: '#EEF2FF' }]}>
+                                    <Text style={{ fontSize: 14, fontWeight: '700', color: Colors.primary, marginRight: 2 }}>Rs.</Text>
+                                    <TextInput
+                                        style={[styles.input, { marginLeft: 0, fontWeight: '700', color: Colors.primary }]}
+                                        value={prepaymentAmount}
+                                        onChangeText={setPrepaymentAmount}
+                                        keyboardType="numeric"
+                                        editable={isEditing}
+                                        placeholder="0"
+                                        placeholderTextColor="#9CA3AF"
+                                    />
+                                </View>
+                            </View>
+                        )}
+                    </View>
+
                     <View style={styles.section}>
                         <Text style={styles.label}>Package Description {orderStatus !== 'New Order' && <Text style={{ color: '#EF4444' }}>*</Text>}</Text>
                         <View style={styles.inputContainer}>
@@ -1063,7 +1113,16 @@ const OrderDetailsScreen = ({ route, navigation }: any) => {
 
                 {/* Total Summary */}
                 <View style={styles.totalSummary}>
-                    <Text style={styles.totalLabel}>Total Amount</Text>
+                    <View>
+                        <Text style={styles.totalLabel}>
+                            {paymentStatus === 'Prepayment' ? 'Remaining Due (COD)' : 'Total Amount'}
+                        </Text>
+                        {paymentStatus === 'Prepayment' && (
+                            <Text style={{ fontSize: 11, color: '#16A34A', fontWeight: '700', marginTop: 2 }}>
+                                Prepaid: Rs. {currentPrepayment.toLocaleString()}
+                            </Text>
+                        )}
+                    </View>
                     <Text style={styles.totalValue}>Rs. {totalAmount.toLocaleString()}</Text>
                 </View>
 
@@ -1366,6 +1425,48 @@ const OrderDetailsScreen = ({ route, navigation }: any) => {
                                 </TouchableOpacity>
                             )}
                         />
+                    </View>
+                </TouchableOpacity>
+            </Modal>
+
+            {/* Payment Status Modal */}
+            <Modal
+                visible={paymentStatusModalVisible}
+                transparent={true}
+                animationType="fade"
+                onRequestClose={() => setPaymentStatusModalVisible(false)}
+            >
+                <TouchableOpacity
+                    style={styles.modalOverlay}
+                    activeOpacity={1}
+                    onPress={() => setPaymentStatusModalVisible(false)}
+                >
+                    <View style={styles.modalContent}>
+                        <View style={styles.modalHeader}>
+                            <Text style={styles.modalTitle}>Select Payment Status</Text>
+                            <TouchableOpacity onPress={() => setPaymentStatusModalVisible(false)}>
+                                <X size={20} color={Colors.text} />
+                            </TouchableOpacity>
+                        </View>
+                        {[
+                            { id: 'COD', label: 'Cash on Delivery (COD)' },
+                            { id: 'Prepayment', label: 'Prepayment' }
+                        ].map((item) => (
+                            <TouchableOpacity
+                                key={item.id}
+                                style={styles.modalItem}
+                                onPress={() => {
+                                    setPaymentStatus(item.id as 'COD' | 'Prepayment');
+                                    if (item.id === 'COD') setPrepaymentAmount('0');
+                                    setPaymentStatusModalVisible(false);
+                                }}
+                            >
+                                <Text style={[styles.modalItemText, paymentStatus === item.id && styles.selectedItemText]}>
+                                    {item.label}
+                                </Text>
+                                {paymentStatus === item.id && <Check size={18} color={Colors.primary} />}
+                            </TouchableOpacity>
+                        ))}
                     </View>
                 </TouchableOpacity>
             </Modal>

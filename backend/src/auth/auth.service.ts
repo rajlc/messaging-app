@@ -12,11 +12,24 @@ export class AuthService {
 
     async validateUser(email: string, pass: string): Promise<any> {
         try {
-            const user = await this.usersService.findByEmail(email);
+            const user = await this.usersService.findByEmail(email.trim().toLowerCase());
             if (user && await bcrypt.compare(pass, user.password_hash)) {
+                // Check store status first for non-superadmin users
+                if (user.role?.toLowerCase() !== 'superadmin' && user.store_status) {
+                    if (user.store_status === 'pending') {
+                        return { error: 'Your store registration is pending Superadmin approval.' };
+                    }
+                    if (user.store_status === 'rejected') {
+                        return { error: 'Your store registration was rejected by Superadmin.' };
+                    }
+                    if (user.store_status === 'suspended') {
+                        return { error: 'Your store account has been disabled by Superadmin.' };
+                    }
+                }
+
                 // Check user status and provide specific error messages
                 if (user.status === UserStatus.PENDING) {
-                    return { error: 'Your account is pending approval. Please contact an admin.' };
+                    return { error: 'Your account is pending approval. Please wait for Superadmin approval.' };
                 }
                 if (user.status === UserStatus.DEACTIVE) {
                     return { error: 'Your account has been disabled. Please contact support.' };
@@ -41,6 +54,9 @@ export class AuthService {
             email: user.email,
             sub: user.id,
             role: user.role,
+            store_id: user.store_id || null,
+            store_code: user.store_code || null,
+            store_name: user.store_name || null,
             platforms: user.platforms,
             accounts: user.accounts
         };
@@ -51,6 +67,6 @@ export class AuthService {
     }
 
     async register(userDto: any) {
-        return this.usersService.create(userDto);
+        return this.usersService.createVendorWithStore(userDto);
     }
 }

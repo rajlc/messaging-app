@@ -1,21 +1,22 @@
-import { Controller, Get, Post, Patch, Delete, Body, Param, UseGuards, Headers, UnauthorizedException } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Body, Param, UseGuards, Headers, UnauthorizedException, Request } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
+import { StoreUserGuard } from '../auth/store-user.guard';
 import { PublishingService } from './publishing.service';
 import { CreatePostDto } from './publishing.types';
 
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(AuthGuard('jwt'), StoreUserGuard)
 @Controller('api/publish')
 export class PublishingController {
     constructor(private readonly publishingService: PublishingService) {}
 
     @Get()
-    async getPosts() {
-        return await this.publishingService.getPosts();
+    async getPosts(@Request() req) {
+        return await this.publishingService.getPosts(req.user?.store_id);
     }
 
     @Get(':id')
-    async getPost(@Param('id') id: string) {
-        return await this.publishingService.getPostById(id);
+    async getPost(@Request() req, @Param('id') id: string) {
+        return await this.publishingService.getPostById(id, req.user?.store_id);
     }
 
     @Post('create')
