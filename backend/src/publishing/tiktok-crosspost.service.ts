@@ -302,12 +302,19 @@ export class TikTokCrosspostService implements OnModuleInit, OnModuleDestroy {
             const { data: existingPosts } = await postsQuery;
 
             const alreadyCrosspostedIds = new Set<string>(config.processedVideoIds || []);
+            const validCrosspostedInDbIds = new Set<string>();
             const alreadySyncedTikTokIds = new Set<string>();
             const occupiedScheduledIso: string[] = [];
 
             for (const ep of existingPosts || []) {
                 const srcTtId = ep.platform_content?.source_tiktok_video_id;
-                if (srcTtId) alreadyCrosspostedIds.add(String(srcTtId));
+                if (srcTtId) {
+                    alreadyCrosspostedIds.add(String(srcTtId));
+                    // Track posts that actually succeeded in getting the MP4 video
+                    if (!ep.platform_content?.video_download_warning) {
+                        validCrosspostedInDbIds.add(String(srcTtId));
+                    }
+                }
                 if (ep.status === 'scheduled' && ep.scheduled_at) {
                     occupiedScheduledIso.push(ep.scheduled_at);
                 }
@@ -362,11 +369,12 @@ export class TikTokCrosspostService implements OnModuleInit, OnModuleDestroy {
 
                 let candidates: any[] = [];
                 if (mode === 'latest_one') {
-                    // Pick the single newest video that hasn't been cross-posted yet
+                    // Pick the newest video that does not yet have a valid MP4 cross-post in DB
+                    // (allows re-testing a video if its earlier draft had an MP4 download error or was deleted)
                     const newestFirst = [...ttVideos].sort(
                         (a, b) => (Number(b.create_time) || 0) - (Number(a.create_time) || 0)
                     );
-                    const nextVideo = newestFirst.find((v) => v.id && !alreadyCrosspostedIds.has(String(v.id)));
+                    const nextVideo = newestFirst.find((v) => v.id && !validCrosspostedInDbIds.has(String(v.id)));
                     if (nextVideo) candidates = [nextVideo];
                 } else {
                     // 'new' mode: videos created on/after baselineTimestamp (with 15-min safety buffer) and not yet cross-posted
@@ -693,91 +701,263 @@ export class TikTokCrosspostService implements OnModuleInit, OnModuleDestroy {
         shareUrl: string,
         username?: string
     ): Promise<string> {
-        const candidatePageUrl = shareUrl || (username ? `https://www.tiktok.com/@${username}/video/${videoId}` : '');
-        if (!candidatePageUrl) {
-            throw new Error('TikTok video share_url is unavailable for download.');
+        const candidatePageUrl =
+            shareUrl ||
+            (username
+                ? `https://www.tiktok.com/@${username.replace(/^@/, '')}/video/${videoId}`
+                : `https://www.tiktok.com/@tiktok/video/${videoId}`);
+
+        const BROWSER_UA =
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+        interface Mp4Candidate {
+            provider: string;
+            url: string;
+            referer?: string;
         }
 
-        const mp4Candidates: string[] = [];
-
-        // Strategy 1: TikWM API (GET with HD no-watermark)
-        try {
-            const res = await axios.get('https://www.tikwm.com/api/', {
-                params: { url: candidatePageUrl, hd: 1 },
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    Accept: 'application/json',
-                },
-                timeout: 25000,
-            });
-            const data = res.data?.data;
-            if (res.data?.code === 0 && data) {
-                for (const u of [data.hdplay, data.play, data.wmplay]) {
-                    if (typeof u === 'string' && u.startsWith('http')) mp4Candidates.push(u);
-                }
-            }
-        } catch (err: any) {
-            this.logger.debug(`[TikTokCrosspost] TikWM GET failed: ${err.message}`);
-        }
-
-        // Strategy 2: TikWM API (POST form-urlencoded fallback)
-        if (mp4Candidates.length === 0) {
+        // Resolve candidate MP4 URLs across multiple independent cloud-friendly providers
+        const tryDownloadCandidate = async (cand: Mp4Candidate): Promise<Buffer | null> => {
             try {
-                const form = new URLSearchParams({ url: candidatePageUrl, hd: '1' });
-                const res = await axios.post('https://www.tikwm.com/api/', form.toString(), {
-                    headers: {
-                        'Content-Type': 'application/x-www-form-urlencoded',
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    },
-                    timeout: 25000,
-                });
-                const data = res.data?.data;
-                if (res.data?.code === 0 && data) {
-                    for (const u of [data.hdplay, data.play, data.wmplay]) {
-                        if (typeof u === 'string' && u.startsWith('http')) mp4Candidates.push(u);
-                    }
-                }
-            } catch (err: any) {
-                this.logger.debug(`[TikTokCrosspost] TikWM POST failed: ${err.message}`);
-            }
-        }
+                const headers: Record<string, string> = { 'User-Agent': BROWSER_UA };
+                if (cand.referer) headers.Referer = cand.referer;
 
-        if (mp4Candidates.length === 0) {
-            throw new Error(
-                'Could not resolve direct MP4 download link for this TikTok video (it may still be processing or private). Saved as Draft so you can attach the video manually.'
-            );
-        }
-
-        // Download the first working MP4 binary
-        let videoBuffer: Buffer | null = null;
-        let lastErr = '';
-
-        for (const mp4Url of mp4Candidates) {
-            try {
-                this.logger.log(`[TikTokCrosspost] Downloading TikTok MP4 for video ${videoId}...`);
-                const dlRes = await axios.get(mp4Url, {
+                const dlRes = await axios.get(cand.url, {
                     responseType: 'arraybuffer',
                     timeout: 90000,
+                    maxRedirects: 6,
                     maxContentLength: 200 * 1024 * 1024,
                     maxBodyLength: 200 * 1024 * 1024,
-                    headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    },
+                    headers,
                 });
                 const buf = Buffer.from(dlRes.data);
                 const ct = String(dlRes.headers['content-type'] || '').toLowerCase();
-                if (buf.length > 10_000 && (!ct || ct.includes('video') || ct.includes('octet-stream'))) {
-                    videoBuffer = buf;
-                    break;
+                const hasFtyp = buf.subarray(0, 64).includes(Buffer.from('ftyp'));
+                const isVideoContent = ct.includes('video') || ct.includes('octet-stream') || hasFtyp;
+
+                if (buf.length > 20_000 && isVideoContent && !ct.includes('text/html') && !ct.includes('audio/')) {
+                    this.logger.log(
+                        `[TikTokCrosspost] ✅ Downloaded ${(buf.length / (1024 * 1024)).toFixed(2)} MB MP4 via ${cand.provider} (video ${videoId})`
+                    );
+                    return buf;
                 }
-                lastErr = `Unexpected content (${ct || 'unknown'}, ${buf.length} bytes)`;
+                this.logger.debug(
+                    `[TikTokCrosspost] ${cand.provider} returned non-MP4 response (ct=${ct || 'none'}, bytes=${buf.length}, ftyp=${hasFtyp})`
+                );
+                return null;
             } catch (e: any) {
-                lastErr = e.message;
+                this.logger.debug(`[TikTokCrosspost] ${cand.provider} binary download failed: ${e.response?.status || e.message}`);
+                return null;
+            }
+        };
+
+        const providerResolvers: Array<{ name: string; resolve: () => Promise<Mp4Candidate[]> }> = [
+            // Provider 1: TikMate JSON REST API (cloud/Render-friendly, returns no-watermark HD MP4)
+            {
+                name: 'TikMate',
+                resolve: async () => {
+                    const res = await axios.post(
+                        'https://api.tikmate.app/api/lookup',
+                        new URLSearchParams({ url: candidatePageUrl }).toString(),
+                        {
+                            headers: {
+                                'Content-Type': 'application/x-www-form-urlencoded',
+                                'User-Agent': BROWSER_UA,
+                                Accept: 'application/json',
+                            },
+                            timeout: 20000,
+                        }
+                    );
+                    const d = res.data || {};
+                    const out: Mp4Candidate[] = [];
+                    if (d.success && d.token && d.id) {
+                        out.push({
+                            provider: 'TikMate (HD)',
+                            url: `https://tikmate.app/download/${d.token}/${d.id}.mp4?hd=1`,
+                            referer: 'https://tikmate.app/',
+                        });
+                        out.push({
+                            provider: 'TikMate (SD)',
+                            url: `https://tikmate.app/download/${d.token}/${d.id}.mp4`,
+                            referer: 'https://tikmate.app/',
+                        });
+                    }
+                    return out;
+                },
+            },
+            // Provider 2: TikVideo / SnapCDN API (returns MP4 HD + direct TikTok CDN MP4)
+            {
+                name: 'TikVideo',
+                resolve: async () => {
+                    const res = await axios.post(
+                        'https://tikvideo.app/api/ajaxSearch',
+                        new URLSearchParams({ q: candidatePageUrl, lang: 'en' }).toString(),
+                        {
+                            headers: {
+                                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                                Origin: 'https://tikvideo.app',
+                                Referer: 'https://tikvideo.app/en',
+                                'X-Requested-With': 'XMLHttpRequest',
+                                'User-Agent': BROWSER_UA,
+                            },
+                            timeout: 20000,
+                        }
+                    );
+                    const html = String(res.data?.data || '');
+                    const anchors = [...html.matchAll(/<a[^>]+href="(https:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)];
+                    const out: Mp4Candidate[] = [];
+                    // Prioritize HD MP4, then other MP4 links, explicitly excluding MP3 audio
+                    const sorted = anchors
+                        .map(([, href, rawLabel]) => ({
+                            href,
+                            label: rawLabel.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().toLowerCase(),
+                        }))
+                        .filter((a) => !a.label.includes('mp3') && !a.href.includes('.mp3') && (a.label.includes('mp4') || a.href.includes('snapcdn') || a.href.includes('tiktokcdn')))
+                        .sort((a, b) => (b.label.includes('hd') ? 1 : 0) - (a.label.includes('hd') ? 1 : 0));
+
+                    for (const item of sorted) {
+                        out.push({
+                            provider: `TikVideo (${item.label || 'mp4'})`,
+                            url: item.href,
+                            referer: 'https://tikvideo.app/',
+                        });
+                    }
+                    return out;
+                },
+            },
+            // Provider 3: SSSTik / TikCDN (token fetch + no-watermark download)
+            {
+                name: 'SSSTik',
+                resolve: async () => {
+                    const home = await axios.get('https://ssstik.io/en', {
+                        headers: { 'User-Agent': BROWSER_UA },
+                        timeout: 15000,
+                    });
+                    const ttMatch = String(home.data || '').match(/s_tt\s*=\s*'([^']+)'/);
+                    if (!ttMatch) return [];
+                    const res = await axios.post(
+                        'https://ssstik.io/abc?url=dl',
+                        new URLSearchParams({ id: candidatePageUrl, locale: 'en', tt: ttMatch[1] }).toString(),
+                        {
+                            headers: {
+                                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                                Origin: 'https://ssstik.io',
+                                Referer: 'https://ssstik.io/en',
+                                'User-Agent': BROWSER_UA,
+                            },
+                            timeout: 20000,
+                        }
+                    );
+                    const html = String(res.data || '');
+                    const anchors = [...html.matchAll(/<a[^>]+href="(https:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)];
+                    const out: Mp4Candidate[] = [];
+                    for (const [, href, rawLabel] of anchors) {
+                        const label = rawLabel.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (label.includes('mp3') || href.includes('/m/')) continue;
+                        if (href.includes('tikcdn') || label.includes('watermark') || label.includes('download')) {
+                            out.push({
+                                provider: 'SSSTik',
+                                url: href,
+                                referer: 'https://ssstik.io/',
+                            });
+                        }
+                    }
+                    return out;
+                },
+            },
+            // Provider 4: TikWM with full browser XHR headers
+            {
+                name: 'TikWM',
+                resolve: async () => {
+                    const res = await axios.post(
+                        'https://www.tikwm.com/api/',
+                        new URLSearchParams({ url: candidatePageUrl, hd: '1' }).toString(),
+                        {
+                            headers: {
+                                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                                Accept: 'application/json, text/javascript, */*; q=0.01',
+                                'X-Requested-With': 'XMLHttpRequest',
+                                Origin: 'https://www.tikwm.com',
+                                Referer: 'https://www.tikwm.com/',
+                                'User-Agent': BROWSER_UA,
+                            },
+                            timeout: 20000,
+                        }
+                    );
+                    const data = res.data?.data;
+                    const out: Mp4Candidate[] = [];
+                    if (res.data?.code === 0 && data) {
+                        for (const u of [data.hdplay, data.play, data.wmplay]) {
+                            if (typeof u === 'string' && u.startsWith('http')) {
+                                out.push({ provider: 'TikWM', url: u, referer: 'https://www.tikwm.com/' });
+                            }
+                        }
+                    }
+                    return out;
+                },
+            },
+        ];
+
+        // Optional Provider 5: RapidAPI TikTok downloader if TIKTOK_RAPIDAPI_KEY env var is configured
+        if (process.env.TIKTOK_RAPIDAPI_KEY) {
+            providerResolvers.unshift({
+                name: 'RapidAPI-TikTok',
+                resolve: async () => {
+                    const host = process.env.TIKTOK_RAPIDAPI_HOST || 'tiktok-video-no-watermark2.p.rapidapi.com';
+                    const res = await axios.get(`https://${host}/`, {
+                        params: { url: candidatePageUrl, hd: 1 },
+                        headers: {
+                            'X-RapidAPI-Key': process.env.TIKTOK_RAPIDAPI_KEY!,
+                            'X-RapidAPI-Host': host,
+                        },
+                        timeout: 20000,
+                    });
+                    const data = res.data?.data;
+                    const out: Mp4Candidate[] = [];
+                    if (data) {
+                        for (const u of [data.hdplay, data.play, data.wmplay]) {
+                            if (typeof u === 'string' && u.startsWith('http')) {
+                                out.push({ provider: 'RapidAPI-TikTok', url: u });
+                            }
+                        }
+                    }
+                    return out;
+                },
+            });
+        }
+
+        // Waterfall: try each provider in order until we obtain a verified MP4 binary
+        let videoBuffer: Buffer | null = null;
+        const providerErrors: string[] = [];
+
+        for (const p of providerResolvers) {
+            try {
+                this.logger.log(`[TikTokCrosspost] Trying ${p.name} to resolve MP4 for video ${videoId}...`);
+                const candidates = await p.resolve();
+                if (!candidates || candidates.length === 0) {
+                    providerErrors.push(`${p.name}: no MP4 URL`);
+                    continue;
+                }
+                for (const cand of candidates) {
+                    const buf = await tryDownloadCandidate(cand);
+                    if (buf) {
+                        videoBuffer = buf;
+                        break;
+                    }
+                }
+                if (videoBuffer) break;
+                providerErrors.push(`${p.name}: download failed`);
+            } catch (err: any) {
+                const status = err.response?.status ? `HTTP ${err.response.status}` : err.message;
+                providerErrors.push(`${p.name}: ${status}`);
+                this.logger.debug(`[TikTokCrosspost] ${p.name} resolver failed: ${status}`);
             }
         }
 
         if (!videoBuffer) {
-            throw new Error(`Failed to download MP4 video binary (${lastErr || 'empty response'}).`);
+            throw new Error(
+                `Could not download MP4 for TikTok video (${providerErrors.join('; ')}). Saved as Draft so you can attach the video manually.`
+            );
         }
 
         // Upload permanent MP4 to Supabase Storage ('content' bucket) so Facebook Reels & preview both work reliably
