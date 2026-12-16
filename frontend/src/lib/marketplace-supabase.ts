@@ -370,6 +370,29 @@ export async function fetchMarketplaceProducts(): Promise<ProductItem[]> {
 
 export async function saveMarketplaceProduct(product: Partial<ProductItem>): Promise<ProductItem> {
     const profileData = { ...(product.profile_data || {}) };
+
+    // When editing an existing item, remember which fields the user changed by hand
+    // so a later "Sync API" does not overwrite them.
+    if (product.id && !product.id.startsWith('mp-temp')) {
+        const { data: prevRow } = await marketplaceSupabase
+            .from('marketplace_products')
+            .select('description, category, profile_data')
+            .eq('id', product.id)
+            .maybeSingle();
+        const prev: any = prevRow?.profile_data || {};
+        if (prev._source) profileData._source = prev._source;
+        const locked: Record<string, boolean> = { ...(prev._locked || {}) };
+        for (const k of Object.keys(profileData)) {
+            if (k.startsWith('_') || !prev[k]) continue;
+            if (String(profileData[k]?.title || '').trim() !== String(prev[k]?.title || '').trim()) locked.title = true;
+            if (Number(profileData[k]?.price) !== Number(prev[k]?.price)) locked.price = true;
+        }
+        if (prevRow) {
+            if ((product.description || '').trim() !== (prevRow.description || '').trim()) locked.description = true;
+            if ((product.category || '') !== (prevRow.category || '')) locked.category = true;
+        }
+        if (Object.keys(locked).length) profileData._locked = locked;
+    }
     if (product.inventory_id) {
         const cleanInvId = String(product.inventory_id).trim();
         const { data: existingRows } = await marketplaceSupabase
@@ -490,4 +513,80 @@ export async function batchUpdateProductStatus(productIds: string[], targetProfi
     }
 
     return true;
+}
+
+/* ─────────────────── FACEBOOK MARKETPLACE API SYNC ─────────────────── */
+
+export interface ApiSyncProduct {
+    product_id: string;
+    title: string;
+    description: string;
+    category: string;
+    price: number;
+    images: string[];
+}
+
+/**
+ * Upsert products coming from the Marketplace API.
+ * Matched by inventory product id (profile_data._inventory_id).
+ * Existing rows keep their status_map / location; content is refreshed from the API.
+ */
+export async function syncApiProductsToListing(
+    apiProducts: ApiSyncProduct[],
+    profiles: MarketplaceProfile[],
+    existing: ProductItem[]
+): Promise<{ added: number; updated: number; failed: number }> {
+    const byInv = new Map<string, ProductItem>();
+    for (const p of existing) {
+        if (p.inventory_id) byInv.set(String(p.inventory_id).trim(), p);
+    }
+
+    let added = 0, updated = 0, failed = 0;
+    const profileNames = profiles.length ? profiles.map(p => p.name) : ['Default'];
+
+    for (const ap of apiProducts) {
+        const invId = String(ap.product_id).trim();
+        const prev = byInv.get(invId);
+        const images = (ap.images || []).filter(Boolean);
+
+        // API description already contains the seller contact end-text → use as final description
+        const locked: Record<string, boolean> = (prev?.profile_data as any)?._locked || {};
+        const prevPD: Record<string, any> = prev?.profile_data || {};
+        const profile_data: Record<string, any> = { _inventory_id: invId, _source: 'facebook-api' };
+        if (Object.keys(locked).length) profile_data._locked = locked;
+        for (const name of profileNames) {
+            profile_data[name] = {
+                title: locked.title && prevPD[name]?.title ? prevPD[name].title : ap.title,
+                price: locked.price && prevPD[name]?.price !== undefined ? prevPD[name].price : (Number(ap.price) || 0),
+                final_description: locked.description && prevPD[name]?.final_description !== undefined
+                    ? prevPD[name].final_description
+                    : (ap.description || ''),
+            };
+        }
+
+        const status_map: Record<string, 'pending' | 'completed'> = { ...(prev?.status_map || {}) };
+        for (const name of profileNames) if (!status_map[name]) status_map[name] = 'pending';
+
+        const payload: any = {
+            description: locked.description && prev ? prev.description : (ap.description || ''),
+            category: locked.category && prev ? prev.category : (ap.category || 'General'),
+            condition: 'New',
+            location: prev?.location || 'Kathmandu',
+            images,
+            profile_data,
+            status_map,
+            updated_at: new Date().toISOString(),
+        };
+
+        const q = prev
+            ? marketplaceSupabase.from('marketplace_products').update(payload).eq('id', prev.id)
+            : marketplaceSupabase.from('marketplace_products').insert(payload);
+        const { error } = await q;
+        if (error) {
+            console.error('[Marketplace API Sync] failed for', invId, error);
+            failed++;
+        } else if (prev) updated++;
+        else added++;
+    }
+    return { added, updated, failed };
 }

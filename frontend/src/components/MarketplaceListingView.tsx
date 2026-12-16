@@ -28,6 +28,7 @@ import {
     searchInventoryProducts,
     fetchListedInventoryIds,
     fetchPendingInventoryProducts,
+    syncApiProductsToListing,
     MarketplaceProfile,
     MarketplaceCategory,
     MarketplaceLocation,
@@ -35,6 +36,82 @@ import {
     ImageFolderSetting,
     InventoryProductRef
 } from '@/lib/marketplace-supabase';
+import { fetchFacebookApiProducts } from '@/app/actions/mp-api-actions';
+
+/* ─── Smart pagination: 1 … 4 5 [6] 7 8 … 63, prev/next, first/last, jump-to-page, page size ─── */
+function getPageItems(current: number, total: number): (number | '…')[] {
+    if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+    const items: (number | '…')[] = [1];
+    const start = Math.max(2, current - 1);
+    const end = Math.min(total - 1, current + 1);
+    if (start > 2) items.push('…');
+    for (let i = start; i <= end; i++) items.push(i);
+    if (end < total - 1) items.push('…');
+    items.push(total);
+    return items;
+}
+
+function SmartPagination({ page, totalPages, total, pageSize, onPage, onPageSize }: {
+    page: number; totalPages: number; total: number; pageSize: number;
+    onPage: (p: number) => void; onPageSize: (n: number) => void;
+}) {
+    const [jump, setJump] = useState('');
+    const from = (page - 1) * pageSize + 1;
+    const to = Math.min(page * pageSize, total);
+    const btn = 'min-w-[32px] h-8 px-2 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-indigo-50 hover:text-indigo-600 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white cursor-pointer transition-all';
+    const go = () => {
+        const n = parseInt(jump, 10);
+        if (!isNaN(n)) onPage(Math.min(Math.max(1, n), totalPages));
+        setJump('');
+    };
+
+    return (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-900/40">
+            <div className="flex items-center gap-3 text-xs text-slate-500">
+                <span>Showing <strong className="text-slate-700 dark:text-slate-200">{from}–{to}</strong> of <strong className="text-slate-700 dark:text-slate-200">{total}</strong></span>
+                <select
+                    value={pageSize}
+                    onChange={(e) => onPageSize(Number(e.target.value))}
+                    className="h-8 px-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+                >
+                    {[10, 25, 50, 100].map(n => <option key={n} value={n}>{n} / page</option>)}
+                </select>
+            </div>
+
+            <div className="flex items-center gap-1">
+                <button className={btn} disabled={page === 1} onClick={() => onPage(1)} title="First page">«</button>
+                <button className={btn} disabled={page === 1} onClick={() => onPage(page - 1)} title="Previous page">‹</button>
+                {getPageItems(page, totalPages).map((it, i) =>
+                    it === '…' ? (
+                        <span key={`e${i}`} className="px-1.5 text-slate-400 text-xs select-none">…</span>
+                    ) : (
+                        <button
+                            key={it}
+                            onClick={() => onPage(it)}
+                            className={`${btn} ${it === page ? '!bg-indigo-600 !text-white !border-indigo-600 hover:!bg-indigo-600' : ''}`}
+                        >
+                            {it}
+                        </button>
+                    )
+                )}
+                <button className={btn} disabled={page === totalPages} onClick={() => onPage(page + 1)} title="Next page">›</button>
+                <button className={btn} disabled={page === totalPages} onClick={() => onPage(totalPages)} title="Last page">»</button>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                <span>Go to</span>
+                <input
+                    value={jump}
+                    onChange={(e) => setJump(e.target.value.replace(/\D/g, ''))}
+                    onKeyDown={(e) => { if (e.key === 'Enter') go(); }}
+                    placeholder={`1-${totalPages}`}
+                    className="w-16 h-8 px-2 text-xs text-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 focus:outline-hidden"
+                />
+                <button className={btn} onClick={go}>Go</button>
+            </div>
+        </div>
+    );
+}
 
 export default function MarketplaceListingView() {
     // Core Data State
@@ -117,6 +194,30 @@ export default function MarketplaceListingView() {
         }
     };
 
+    /* ─── Sync products from Facebook Marketplace API ─── */
+    const [syncing, setSyncing] = useState(false);
+    const handleSyncFromApi = async () => {
+        setSyncing(true);
+        try {
+            const res = await fetchFacebookApiProducts({ force: true });
+            if (!res.success) {
+                alert(`API sync failed: ${res.error}`);
+                return;
+            }
+            if (res.products.length === 0) {
+                alert('API returned no generated products yet.');
+                return;
+            }
+            const r = await syncApiProductsToListing(res.products, profiles, products);
+            await loadAllData();
+            alert(`API sync complete: ${r.added} added, ${r.updated} updated${r.failed ? `, ${r.failed} failed` : ''}.`);
+        } catch (e: any) {
+            alert(`API sync error: ${e?.message || e}`);
+        } finally {
+            setSyncing(false);
+        }
+    };
+
     /* ─── Selection Helpers ─── */
     const filteredProducts = products.filter(p => {
         const matchesSearch = !searchQuery || 
@@ -136,12 +237,26 @@ export default function MarketplaceListingView() {
         return matchesSearch && matchesStatus;
     });
 
+    /* ─── Pagination ─── */
+    const [page, setPage] = useState(1);
+    const [pageSize, setPageSize] = useState(10);
+    const totalPages = Math.max(1, Math.ceil(filteredProducts.length / pageSize));
+    const currentPage = Math.min(page, totalPages);
+    const pagedProducts = filteredProducts.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+
+    // Back to page 1 whenever the filters / search / page size change
+    useEffect(() => { setPage(1); }, [searchQuery, selectedProfileFilter, selectedStatusFilter, pageSize]);
+
     const toggleSelectAll = () => {
-        if (selectedProductIds.size === filteredProducts.length && filteredProducts.length > 0) {
-            setSelectedProductIds(new Set());
+        // Select / deselect every product on the CURRENT page (selection is kept across pages)
+        const allOnPageSelected = pagedProducts.length > 0 && pagedProducts.every(p => selectedProductIds.has(p.id));
+        const next = new Set(selectedProductIds);
+        if (allOnPageSelected) {
+            pagedProducts.forEach(p => next.delete(p.id));
         } else {
-            setSelectedProductIds(new Set(filteredProducts.map(p => p.id)));
+            pagedProducts.forEach(p => next.add(p.id));
         }
+        setSelectedProductIds(next);
     };
 
     const toggleSelect = (id: string) => {
@@ -254,6 +369,20 @@ export default function MarketplaceListingView() {
                                 </span>
                             </div>
                         </div>
+
+                        {/* Column 1b: Sync from Marketplace API */}
+                        <button
+                            onClick={handleSyncFromApi}
+                            disabled={syncing}
+                            className="inline-flex items-center justify-center gap-2 h-[68px] px-4 rounded-xl text-xs font-bold transition-all cursor-pointer active:scale-95 shadow-2xs bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200/80 disabled:opacity-60"
+                            title="Fetch generated products (title, description, price, images) from the Marketplace API"
+                        >
+                            <RefreshCw size={15} className={`shrink-0 ${syncing ? 'animate-spin' : ''}`} />
+                            <div className="flex flex-col text-left">
+                                <span className="font-extrabold text-[12px] leading-tight">Sync API</span>
+                                <span className="text-[10px] font-medium opacity-80">{syncing ? 'Fetching...' : 'Get products'}</span>
+                            </div>
+                        </button>
 
                         {/* Column 2: Bulk Listing Button */}
                         <button
@@ -408,7 +537,7 @@ export default function MarketplaceListingView() {
                                     <tr className="bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-700 text-[11px] font-bold uppercase tracking-wider text-slate-400">
                                         <th className="p-3.5 w-10 text-center">
                                             <button onClick={toggleSelectAll} className="cursor-pointer border-none bg-transparent text-slate-500">
-                                                {selectedProductIds.size === filteredProducts.length && filteredProducts.length > 0 ? (
+                                                {pagedProducts.length > 0 && pagedProducts.every(p => selectedProductIds.has(p.id)) ? (
                                                     <CheckSquare size={16} className="text-indigo-600" />
                                                 ) : (
                                                     <Square size={16} />
@@ -424,7 +553,7 @@ export default function MarketplaceListingView() {
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60 text-xs">
-                                    {filteredProducts.map(product => {
+                                    {pagedProducts.map(product => {
                                         const isSelected = selectedProductIds.has(product.id);
                                         return (
                                             <tr
@@ -452,7 +581,7 @@ export default function MarketplaceListingView() {
                                                         title="Click to view all images"
                                                     >
                                                         {product.images?.[0] ? (
-                                                            <img src={product.images[0]} alt="" className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                                                            <img src={product.images[0]} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
                                                         ) : (
                                                             <div className="w-full h-full flex items-center justify-center text-[10px] text-slate-400 font-bold">
                                                                 No img
@@ -582,6 +711,16 @@ export default function MarketplaceListingView() {
                                     })}
                                 </tbody>
                             </table>
+                            {filteredProducts.length > 10 && (
+                                <SmartPagination
+                                    page={currentPage}
+                                    totalPages={totalPages}
+                                    total={filteredProducts.length}
+                                    pageSize={pageSize}
+                                    onPage={(p) => { setPage(p); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                                    onPageSize={setPageSize}
+                                />
+                            )}
                         </div>
                     )}
                 </div>
@@ -1645,8 +1784,10 @@ function AddListModal({
 
         // Validate images (minimum 2 non-empty)
         const cleanImages = imageUrls.map(u => u.trim()).filter(Boolean);
-        if (cleanImages.length < 2) {
-            setError('Please provide at least 2 image URLs (Image 1 and Image 2 are required).');
+        const isApiItem = (product?.profile_data as any)?._source === 'facebook-api';
+        const minImages = isApiItem ? 1 : 2;
+        if (cleanImages.length < minImages) {
+            setError(`Please provide at least ${minImages} image URL${minImages > 1 ? 's' : ''}.`);
             return;
         }
 
@@ -1672,7 +1813,9 @@ function AddListModal({
             for (const p of profiles) {
                 const row = profileRows[p.name] || { title: profileRows[firstProfileName].title, price: profileRows[firstProfileName].price };
                 const lastDesc = (p.last_description || '').trim();
-                const finalDesc = [baseDescription.trim(), lastDesc].filter(Boolean).join('\n\n');
+                const finalDesc = isApiItem
+                    ? baseDescription.trim() // API description already contains the seller contact text
+                    : [baseDescription.trim(), lastDesc].filter(Boolean).join('\n\n');
 
                 profileData[p.name] = {
                     title: row.title.trim() || profileRows[firstProfileName].title.trim(),
@@ -2008,6 +2151,9 @@ function AddListModal({
                                 onChange={(e) => setCategory(e.target.value)}
                                 className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 focus:outline-hidden"
                             >
+                                {category && !categories.some(c => c.name === category) && (
+                                    <option value={category}>{category}</option>
+                                )}
                                 {categories.map(c => (
                                     <option key={c.id} value={c.name}>{c.name}</option>
                                 ))}
