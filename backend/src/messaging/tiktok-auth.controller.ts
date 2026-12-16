@@ -1,4 +1,5 @@
 import { Controller, Get, Query, Req, Res, Logger } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import type { Request, Response } from 'express';
 import axios from 'axios';
 import * as crypto from 'crypto';
@@ -9,12 +10,83 @@ export class TikTokAuthController {
     private readonly logger = new Logger(TikTokAuthController.name);
     private readonly baseUrl = 'https://open.tiktokapis.com/v2';
 
+    constructor(private readonly jwtService: JwtService) {}
+
     private getClientKey(): string {
         return process.env.TIKTOK_CLIENT_KEY || 'sbaw0vxyrl88absiib';
     }
 
     private getClientSecret(): string {
         return process.env.TIKTOK_CLIENT_SECRET || 'FsLSzB4m3It73dZZOyJ5LZ3IeAbtiX06';
+    }
+
+    private getStateSecret(): string {
+        return process.env.JWT_SECRET || this.getClientSecret() || 'tiktok_oauth_state_secret';
+    }
+
+    private encodeState(data: { storeId?: string | null; returnOrigin?: string | null }): string {
+        const payload = {
+            n: crypto.randomBytes(8).toString('hex'),
+            s: data.storeId || null,
+            o: data.returnOrigin || null,
+        };
+        const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+        const sig = crypto
+            .createHmac('sha256', this.getStateSecret())
+            .update(encoded)
+            .digest('base64url')
+            .slice(0, 16);
+        return `${encoded}.${sig}`;
+    }
+
+    private decodeState(state?: string): { storeId: string | null; returnOrigin: string | null } {
+        if (!state || !state.includes('.')) {
+            return { storeId: null, returnOrigin: null };
+        }
+        try {
+            const [encoded, sig] = state.split('.');
+            const expected = crypto
+                .createHmac('sha256', this.getStateSecret())
+                .update(encoded)
+                .digest('base64url')
+                .slice(0, 16);
+            if (sig !== expected) {
+                return { storeId: null, returnOrigin: null };
+            }
+            const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+            const origin =
+                typeof parsed.o === 'string' && /^https?:\/\/[^/\s]+/i.test(parsed.o)
+                    ? parsed.o
+                    : null;
+            return {
+                storeId: typeof parsed.s === 'string' ? parsed.s : null,
+                returnOrigin: origin,
+            };
+        } catch {
+            return { storeId: null, returnOrigin: null };
+        }
+    }
+
+    private async resolveStoreIdFromToken(token?: string): Promise<string | null> {
+        if (!token) return null;
+        try {
+            const payload: any = this.jwtService.verify(token, {
+                secret: process.env.JWT_SECRET || 'fallback_secret',
+            });
+            if (payload?.store_id) return payload.store_id;
+            if (payload?.sub) {
+                const { data: userRow } = await supabaseService
+                    .getClient()
+                    .from('users')
+                    .select('store_id')
+                    .eq('id', payload.sub)
+                    .maybeSingle();
+                if (userRow?.store_id) return userRow.store_id;
+            }
+        } catch {
+            // Token invalid or expired; fallback handled below
+        }
+        return null;
     }
 
     private getRedirectUri(req: Request): string {
@@ -31,17 +103,24 @@ export class TikTokAuthController {
      * Step 1: Initiate TikTok OAuth Login
      */
     @Get('login')
-    login(@Req() req: Request, @Res() res: Response) {
+    async login(
+        @Query('token') token: string,
+        @Query('origin') origin: string,
+        @Req() req: Request,
+        @Res() res: Response,
+    ) {
         const clientKey = this.getClientKey();
         const redirectUri = this.getRedirectUri(req);
-        const csrfState = crypto.randomBytes(16).toString('hex');
+        const storeId = (await this.resolveStoreIdFromToken(token)) || (await supabaseService.getDefaultStoreId());
+        const safeOrigin = origin && /^https?:\/\/[^/\s]+/i.test(origin) ? origin : null;
+        const oauthState = this.encodeState({ storeId, returnOrigin: safeOrigin });
 
         // Scopes: user profile info, video publish, video upload, video list
         const scope = 'user.info.basic,video.publish,video.upload,video.list';
 
-        const authUrl = `https://www.tiktok.com/v2/auth/authorize/?client_key=${clientKey}&scope=${encodeURIComponent(scope)}&response_type=code&redirect_uri=${encodeURIComponent(redirectUri)}&state=${csrfState}`;
+        const authUrl = `https://www.tiktok.com/v2/auth/authorize/?client_key=${clientKey}&scope=${encodeURIComponent(scope)}&response_type=code&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(oauthState)}`;
 
-        this.logger.log(`[TikTok OAuth] Redirecting to TikTok Auth: ${authUrl}`);
+        this.logger.log(`[TikTok OAuth] Redirecting to TikTok Auth (storeId=${storeId || 'none'}, redirectUri=${redirectUri})`);
         return res.redirect(authUrl);
     }
 
@@ -58,6 +137,8 @@ export class TikTokAuthController {
         @Res() res: Response
     ) {
         this.logger.log(`[TikTok OAuth Callback] code: ${code ? 'received' : 'none'}, error: ${error || 'none'}`);
+        const { storeId: stateStoreId, returnOrigin } = this.decodeState(state);
+        const fallbackFrontendUrl = returnOrigin || process.env.FRONTEND_URL || '/';
 
         if (error || !code) {
             const errMessage = errorDesc || error || 'Authorization was cancelled or failed';
@@ -70,9 +151,13 @@ export class TikTokAuthController {
                         <div style="font-size: 3rem; margin-bottom: 1rem;">❌</div>
                         <h2 style="margin-bottom: 0.5rem;">TikTok Connection Failed</h2>
                         <p style="color: #94a3b8; font-size: 0.9rem; line-height: 1.5;">${errMessage}</p>
-                        <button onclick="window.close()" style="margin-top: 1.5rem; background: #ef4444; color: white; border: none; padding: 0.6rem 1.5rem; border-radius: 0.75rem; font-weight: bold; cursor: pointer;">Close Window</button>
+                        <button onclick="goBack()" style="margin-top: 1.5rem; background: #ef4444; color: white; border: none; padding: 0.65rem 1.5rem; border-radius: 0.75rem; font-weight: bold; cursor: pointer;">Close / Return</button>
                     </div>
                     <script>
+                        function goBack() {
+                            window.close();
+                            setTimeout(function() { window.location.href = ${JSON.stringify(fallbackFrontendUrl)}; }, 200);
+                        }
                         if (window.opener) {
                             window.opener.postMessage({ type: 'TIKTOK_AUTH_ERROR', error: ${JSON.stringify(errMessage)} }, '*');
                         }
@@ -102,10 +187,9 @@ export class TikTokAuthController {
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
             });
 
-            this.logger.log(`[TikTok OAuth] Token Response: ${JSON.stringify(tokenRes.data)}`);
+            this.logger.log(`[TikTok OAuth] Token Response received.`);
 
             const raw = tokenRes.data || {};
-            // In TikTok API v2, access_token and open_id are returned at the root of the JSON response
             const tokenData = (raw.access_token ? raw : raw.data) || {};
 
             if (raw.error) {
@@ -149,16 +233,21 @@ export class TikTokAuthController {
                 this.logger.warn(`[TikTok OAuth] Could not fetch profile details: ${err.message}`);
             }
 
-            // 3. Save to database (`pages` table)
-            const supabase = (supabaseService as any).supabase;
-            const { data: existing } = await supabase
+            // 3. Save to database (`pages` table) with store_id properly attached!
+            const supabase = supabaseService.getClient();
+            const resolvedStoreId = stateStoreId || (await supabaseService.getDefaultStoreId());
+
+            let existingQuery = supabase
                 .from('pages')
-                .select('id')
-                .eq('page_id', openId)
-                .maybeSingle();
+                .select('id, store_id')
+                .eq('page_id', openId);
+            if (resolvedStoreId) {
+                existingQuery = existingQuery.or(`store_id.eq.${resolvedStoreId},store_id.is.null`);
+            }
+            const { data: existing } = await existingQuery.limit(1).maybeSingle();
 
             if (existing) {
-                await supabase.from('pages').update({
+                const { error: updErr } = await supabase.from('pages').update({
                     page_name: `${displayName} (TikTok)`,
                     username: username,
                     profile_picture_url: avatarUrl,
@@ -168,10 +257,13 @@ export class TikTokAuthController {
                     tiktok_token_expires_at: tokenExpiresAt,
                     tiktok_refresh_expires_at: refreshExpiresAt,
                     platform: 'tiktok',
+                    is_active: true,
+                    ...(resolvedStoreId ? { store_id: resolvedStoreId } : {}),
                     updated_at: new Date().toISOString()
                 }).eq('id', existing.id);
+                if (updErr) throw new Error(`Failed to update TikTok account: ${updErr.message}`);
             } else {
-                await supabase.from('pages').insert({
+                const { error: insErr } = await supabase.from('pages').insert({
                     page_name: `${displayName} (TikTok)`,
                     username: username,
                     profile_picture_url: avatarUrl,
@@ -182,14 +274,21 @@ export class TikTokAuthController {
                     tiktok_token_expires_at: tokenExpiresAt,
                     tiktok_refresh_expires_at: refreshExpiresAt,
                     platform: 'tiktok',
+                    is_active: true,
+                    ...(resolvedStoreId ? { store_id: resolvedStoreId } : {}),
                     created_at: new Date().toISOString(),
                     updated_at: new Date().toISOString()
                 });
+                if (insErr) throw new Error(`Failed to save TikTok account: ${insErr.message}`);
             }
 
-            this.logger.log(`[TikTok OAuth] Successfully connected TikTok account: ${displayName} (@${username || openId})`);
+            this.logger.log(`[TikTok OAuth] Successfully connected TikTok account: ${displayName} (@${username || openId}) for store=${resolvedStoreId || 'default'}`);
 
-            // 4. Return success HTML to close popup
+            const returnUrlWithFlag = returnOrigin
+                ? `${returnOrigin}/?tiktok_connected=${encodeURIComponent(username || displayName)}`
+                : fallbackFrontendUrl;
+
+            // 4. Return success HTML that notifies opener OR cleanly returns to frontend even if Chrome COOP severed window.opener
             return res.send(`
                 <!DOCTYPE html>
                 <html>
@@ -198,18 +297,33 @@ export class TikTokAuthController {
                     <div style="text-align: center; max-width: 420px; padding: 2.5rem; background: #1e293b; border-radius: 1.5rem; box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.5);">
                         <div style="width: 60px; height: 60px; border-radius: 50%; background: #10b981; display: flex; align-items: center; justify-content: center; font-size: 2rem; margin: 0 auto 1.25rem;">✓</div>
                         <h2 style="margin: 0 0 0.5rem; font-size: 1.4rem;">Connected Successfully!</h2>
-                        <p style="color: #94a3b8; font-size: 0.95rem; margin: 0 0 1rem;">
+                        <p style="color: #94a3b8; font-size: 0.95rem; margin: 0 0 1.25rem;">
                             TikTok account <b>${displayName}</b> (${username ? '@' + username : openId}) has been linked.
                         </p>
-                        <p style="color: #64748b; font-size: 0.8rem;">Closing window in a moment…</p>
+                        <button onclick="finishAuth()" style="background: #4f46e5; color: white; border: none; padding: 0.7rem 1.5rem; border-radius: 0.75rem; font-weight: bold; cursor: pointer; font-size: 0.9rem;">
+                            Return to Dashboard
+                        </button>
+                        <p style="color: #64748b; font-size: 0.8rem; margin-top: 1rem;">Closing automatically…</p>
                     </div>
                     <script>
-                        if (window.opener) {
-                            window.opener.postMessage({ type: 'TIKTOK_AUTH_SUCCESS', username: ${JSON.stringify(username || displayName)} }, '*');
-                            setTimeout(() => { window.close(); }, 1500);
-                        } else {
-                            setTimeout(() => { window.location.href = '/settings'; }, 2000);
+                        function finishAuth() {
+                            try {
+                                if (window.opener) {
+                                    window.opener.postMessage({ type: 'TIKTOK_AUTH_SUCCESS', username: ${JSON.stringify(username || displayName)} }, '*');
+                                }
+                            } catch (e) {}
+                            window.close();
+                            // If browser did not close the window (e.g., same-tab login or COOP), redirect back to the frontend app
+                            setTimeout(function() {
+                                window.location.href = ${JSON.stringify(returnUrlWithFlag)};
+                            }, 400);
                         }
+                        try {
+                            if (window.opener) {
+                                window.opener.postMessage({ type: 'TIKTOK_AUTH_SUCCESS', username: ${JSON.stringify(username || displayName)} }, '*');
+                            }
+                        } catch (e) {}
+                        setTimeout(finishAuth, 1400);
                     </script>
                 </body>
                 </html>
@@ -227,9 +341,13 @@ export class TikTokAuthController {
                         <div style="font-size: 3rem; margin-bottom: 1rem;">⚠️</div>
                         <h2 style="margin-bottom: 0.5rem;">Token Exchange Failed</h2>
                         <p style="color: #ef4444; font-size: 0.9rem; line-height: 1.5; word-break: break-word;">${detail}</p>
-                        <button onclick="window.close()" style="margin-top: 1.5rem; background: #64748b; color: white; border: none; padding: 0.6rem 1.5rem; border-radius: 0.75rem; font-weight: bold; cursor: pointer;">Close Window</button>
+                        <button onclick="goBack()" style="margin-top: 1.5rem; background: #64748b; color: white; border: none; padding: 0.65rem 1.5rem; border-radius: 0.75rem; font-weight: bold; cursor: pointer;">Close / Return</button>
                     </div>
                     <script>
+                        function goBack() {
+                            window.close();
+                            setTimeout(function() { window.location.href = ${JSON.stringify(fallbackFrontendUrl)}; }, 200);
+                        }
                         if (window.opener) {
                             window.opener.postMessage({ type: 'TIKTOK_AUTH_ERROR', error: ${JSON.stringify(detail)} }, '*');
                         }

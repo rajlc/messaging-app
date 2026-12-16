@@ -17,6 +17,8 @@ export default function PagesSettings() {
     const [selectedPlatform, setSelectedPlatform] = useState('facebook');
     const [oauthPages, setOauthPages] = useState<any[]>([]);
     const [isOauthModalOpen, setIsOauthModalOpen] = useState(false);
+    const [fetchError, setFetchError] = useState('');
+    const [popupFallbackUrl, setPopupFallbackUrl] = useState<{ label: string; url: string } | null>(null);
 
     useEffect(() => {
         const handleMessage = (event: MessageEvent) => {
@@ -24,6 +26,7 @@ export default function PagesSettings() {
                 setOauthPages(event.data.pages || []);
                 setIsOauthModalOpen(true);
             } else if (event.data && event.data.type === 'TIKTOK_AUTH_SUCCESS') {
+                setPopupFallbackUrl(null);
                 fetchPages();
                 alert(`TikTok account ${event.data.username ? '@' + event.data.username : ''} connected successfully!`);
             } else if (event.data && event.data.type === 'TIKTOK_AUTH_ERROR') {
@@ -35,22 +38,69 @@ export default function PagesSettings() {
         return () => window.removeEventListener('message', handleMessage);
     }, []);
 
+    const openCenteredPopup = (url: string, targetName: string, label: string, width = 580, height = 720, onClosed?: () => void) => {
+        setPopupFallbackUrl(null);
+        const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+        const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+        const features = `width=${width},height=${height},left=${left},top=${top},scrollbars=yes,resizable=yes,status=no,toolbar=no,menubar=no`;
+
+        const popup = window.open(url, targetName, features);
+
+        // Chrome's popup blocker can return null or an immediately closed window
+        if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+            setPopupFallbackUrl({ label, url });
+            return null;
+        }
+
+        try {
+            popup.focus();
+        } catch {
+            // ignore cross-origin focus error
+        }
+
+        // Poll for popup closure (handles Chrome COOP severing window.opener after cross-origin OAuth redirects)
+        if (onClosed) {
+            const timer = window.setInterval(() => {
+                try {
+                    if (popup.closed) {
+                        window.clearInterval(timer);
+                        onClosed();
+                    }
+                } catch {
+                    window.clearInterval(timer);
+                }
+            }, 900);
+            window.setTimeout(() => window.clearInterval(timer), 10 * 60 * 1000);
+        }
+
+        return popup;
+    };
+
     const handleFacebookLoginConnect = () => {
         const appId = '900380315905703';
         const redirectUri = `${window.location.origin}/auth/facebook/callback`;
         const scope = selectedPlatform === 'facebook'
             ? 'pages_show_list,pages_messaging,pages_read_engagement,pages_manage_metadata,pages_manage_posts,business_management'
             : 'pages_show_list,pages_messaging,pages_read_engagement,pages_manage_metadata,pages_manage_posts,business_management,instagram_basic,instagram_manage_messages,instagram_content_publish';
-        
+
         const oauthUrl = `https://www.facebook.com/v21.0/dialog/oauth?client_id=${appId}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent(scope)}&auth_type=rerequest&return_scopes=true&response_type=code`;
-        
-        window.open(oauthUrl, 'Facebook Connect', 'width=600,height=650,status=no,toolbar=no,menubar=no,location=no');
+
+        openCenteredPopup(oauthUrl, 'FacebookConnectPopup', 'Facebook Login', 600, 680);
     };
 
     const handleTikTokLoginConnect = () => {
-        const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002';
-        const loginUrl = `${apiUrl}/api/auth/tiktok/login`;
-        window.open(loginUrl, 'TikTok Connect', 'width=600,height=750,status=no,toolbar=no,menubar=no,location=no');
+        const apiUrl = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002').replace(/\/+$/, '');
+        const token = typeof window !== 'undefined' ? localStorage.getItem('token') || '' : '';
+        const origin = typeof window !== 'undefined' ? window.location.origin : '';
+        const qs = new URLSearchParams();
+        if (token) qs.set('token', token);
+        if (origin) qs.set('origin', origin);
+        const loginUrl = `${apiUrl}/api/auth/tiktok/login?${qs.toString()}`;
+
+        openCenteredPopup(loginUrl, 'TikTokConnectPopup', 'TikTok Login', 560, 740, () => {
+            // Refresh connected accounts when popup closes even if COOP severed window.opener
+            fetchPages();
+        });
     };
 
     const handleConnectOauthPage = async (page: { pageId: string; pageName: string; accessToken: string }) => {
@@ -118,16 +168,27 @@ export default function PagesSettings() {
 
     const fetchPages = async () => {
         setIsLoading(true);
+        setFetchError('');
         try {
             const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3002'}/api/pages`, {
                 headers: {
                     'Authorization': `Bearer ${localStorage.getItem('token')}`
                 }
             });
-            const data = await res.json();
-            setPages(data || []);
-        } catch (err) {
+            const data = await res.json().catch(() => null);
+            if (!res.ok) {
+                if (res.status === 401) {
+                    setFetchError('Your session expired. Please log out and sign in again.');
+                } else {
+                    setFetchError(data?.message || `Failed to load connected accounts (HTTP ${res.status})`);
+                }
+                setPages([]);
+                return;
+            }
+            setPages(Array.isArray(data) ? data : []);
+        } catch (err: any) {
             console.error('Failed to fetch pages:', err);
+            setFetchError('Could not reach the backend server to load connected pages. Click Retry.');
         } finally {
             setIsLoading(false);
         }
@@ -274,6 +335,47 @@ export default function PagesSettings() {
                             </div>
                         )}
                     </div>
+
+                    {/* Popup Blocker Fallback Banner */}
+                    {popupFallbackUrl && (
+                        <div className="mb-6 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex items-center justify-between gap-4 flex-wrap">
+                            <div className="text-xs text-amber-800 dark:text-amber-200">
+                                <p className="font-bold text-sm">Browser blocked the {popupFallbackUrl.label} popup</p>
+                                <p className="mt-0.5 opacity-90">
+                                    Allow popups for this site in Chrome, or click the button on the right to continue directly in this tab.
+                                </p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <a
+                                    href={popupFallbackUrl.url}
+                                    className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm"
+                                >
+                                    Open {popupFallbackUrl.label}
+                                </a>
+                                <button
+                                    type="button"
+                                    onClick={() => setPopupFallbackUrl(null)}
+                                    className="px-3 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
+                                >
+                                    Dismiss
+                                </button>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Fetch Error Banner */}
+                    {fetchError && (
+                        <div className="mb-6 p-4 rounded-2xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800 flex items-center justify-between gap-4 flex-wrap">
+                            <p className="text-xs font-bold text-red-700 dark:text-red-300">{fetchError}</p>
+                            <button
+                                type="button"
+                                onClick={fetchPages}
+                                className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-700 text-white"
+                            >
+                                Retry
+                            </button>
+                        </div>
+                    )}
 
                     {(selectedPlatform !== 'facebook' && selectedPlatform !== 'instagram' && selectedPlatform !== 'tiktok') ? (
                         <div className="flex flex-col items-center justify-center py-20 text-center">

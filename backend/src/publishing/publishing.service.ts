@@ -88,6 +88,21 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
         // Eagerly trigger check on fetch as well
         this.checkAndPublishScheduledPosts().catch(() => {});
 
+        // Auto-claim any orphaned synced posts with store_id IS NULL for the primary store (STR-0001)
+        if (storeId) {
+            try {
+                const defaultStoreId = await supabaseService.getDefaultStoreId();
+                if (defaultStoreId && defaultStoreId === storeId) {
+                    await this.supabase
+                        .from('social_posts')
+                        .update({ store_id: storeId })
+                        .is('store_id', null);
+                }
+            } catch {
+                // Ignore if store_id column not yet present
+            }
+        }
+
         let query = this.supabase
             .from('social_posts')
             .select(`
@@ -859,6 +874,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                                 media_type: mediaType,
                                 status: 'published',
                                 platform_content: { is_synced: true, origin: 'platform_sync' },
+                                ...(page.store_id ? { store_id: page.store_id } : {}),
                                 created_at: fp.created_time,
                                 updated_at: fp.created_time
                             })
@@ -877,6 +893,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                             page_name: page.page_name,
                             status: 'success',
                             platform_post_id: rawId,
+                            ...(page.store_id ? { store_id: page.store_id } : {}),
                             published_at: fp.created_time
                         }).select().single();
 
@@ -1010,6 +1027,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                                 media_type: mediaType,
                                 status: 'published',
                                 platform_content: { is_synced: true, origin: 'platform_sync' },
+                                ...(page.store_id ? { store_id: page.store_id } : {}),
                                 created_at: ip.timestamp,
                                 updated_at: ip.timestamp
                             })
@@ -1028,6 +1046,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                             page_name: page.page_name,
                             status: 'success',
                             platform_post_id: ip.id,
+                            ...(page.store_id ? { store_id: page.store_id } : {}),
                             published_at: ip.timestamp
                         }).select().single();
 
@@ -1099,6 +1118,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                                 media_type: 'video',
                                 status: 'published',
                                 platform_content: { is_synced: true, origin: 'platform_sync' },
+                                ...(page.store_id ? { store_id: page.store_id } : {}),
                                 created_at: new Date().toISOString(),
                                 updated_at: new Date().toISOString(),
                             })
@@ -1113,6 +1133,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                                 page_name: page.page_name,
                                 status: 'success',
                                 platform_post_id: tv.id,
+                                ...(page.store_id ? { store_id: page.store_id } : {}),
                                 published_at: new Date().toISOString(),
                             });
                             existingIds.add(tv.id);

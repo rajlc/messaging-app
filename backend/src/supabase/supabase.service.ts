@@ -499,11 +499,67 @@ export class SupabaseService {
         return data.reverse();
     }
 
+    private defaultStoreIdCache: { id: string | null; at: number } | null = null;
+
     /**
-     * Get connected pages (scoped to storeId when provided)
+     * Resolve the primary default store ID (STR-0001, or the sole store if only one exists).
+     * Used to safely auto-assign legacy / OAuth rows that were inserted with store_id = NULL.
+     */
+    async getDefaultStoreId(): Promise<string | null> {
+        if (this.defaultStoreIdCache && Date.now() - this.defaultStoreIdCache.at < 5 * 60 * 1000) {
+            return this.defaultStoreIdCache.id;
+        }
+        try {
+            const client = this.getClient();
+            const { data: primary } = await client
+                .from('stores')
+                .select('id')
+                .eq('store_code', 'STR-0001')
+                .maybeSingle();
+
+            if (primary?.id) {
+                this.defaultStoreIdCache = { id: primary.id, at: Date.now() };
+                return primary.id;
+            }
+
+            const { data: allStores } = await client
+                .from('stores')
+                .select('id')
+                .order('created_at', { ascending: true })
+                .limit(2);
+
+            const id = allStores && allStores.length === 1 ? allStores[0].id : null;
+            this.defaultStoreIdCache = { id, at: Date.now() };
+            return id;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Get connected pages (scoped to storeId when provided).
+     * For the primary store (STR-0001), also auto-claims any orphaned pages where store_id IS NULL
+     * (e.g. TikTok accounts or pages added from pre-multivendor sessions) so all browsers see the same pages.
      */
     async getPages(storeId?: string) {
-        let query = this.getClient()
+        const client = this.getClient();
+
+        if (storeId) {
+            try {
+                const defaultStoreId = await this.getDefaultStoreId();
+                if (defaultStoreId && defaultStoreId === storeId) {
+                    // Claim any unassigned pages so fresh logins and old browsers always see identical connected pages
+                    await client
+                        .from('pages')
+                        .update({ store_id: storeId })
+                        .is('store_id', null);
+                }
+            } catch {
+                // Ignore if store_id column doesn't exist yet
+            }
+        }
+
+        let query = client
             .from('pages')
             .select('*')
             .order('created_at', { ascending: false });
@@ -512,7 +568,17 @@ export class SupabaseService {
             query = query.eq('store_id', storeId);
         }
 
-        const { data, error } = await query;
+        let { data, error } = await query;
+
+        // Graceful fallback if store_id column has not been migrated yet on production DB
+        if (error && storeId && (error.code === '42703' || String(error.message || '').includes('store_id'))) {
+            const fallbackRes = await client
+                .from('pages')
+                .select('*')
+                .order('created_at', { ascending: false });
+            data = fallbackRes.data;
+            error = fallbackRes.error;
+        }
 
         if (error) {
             console.error('Error fetching pages:', error);
@@ -547,7 +613,7 @@ export class SupabaseService {
             // Ignore settings lookup failures
         }
 
-        return data;
+        return data || [];
     }
 
     /**
