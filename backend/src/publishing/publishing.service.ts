@@ -139,7 +139,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
     /**
      * Create a post (Draft or Immediate Publish or Scheduled)
      */
-    async createPost(dto: CreatePostDto) {
+    async createPost(dto: CreatePostDto, storeId?: string) {
         const isScheduled = !!dto.scheduledAt && new Date(dto.scheduledAt) > new Date();
         const initialStatus: PostStatus = dto.action === 'draft'
             ? 'draft'
@@ -224,19 +224,27 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
         }
 
         // 1. Insert social_posts row
+        const mergedPlatformContent = {
+            is_synced: false,
+            origin: 'webapp',
+            ...(dto.platformContent || {}),
+        };
+        const insertRow: any = {
+            caption: dto.caption || '',
+            hashtags: dto.hashtags || [],
+            media_url: dto.mediaUrl || null,
+            media_type: dto.mediaType || 'none',
+            status: initialStatus,
+            platform_content: mergedPlatformContent,
+            scheduled_at: isScheduled ? new Date(dto.scheduledAt!).toISOString() : null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+        };
+        if (storeId) insertRow.store_id = storeId;
+
         const { data: post, error: postErr } = await this.supabase
             .from('social_posts')
-            .insert({
-                caption: dto.caption || '',
-                hashtags: dto.hashtags || [],
-                media_url: dto.mediaUrl || null,
-                media_type: dto.mediaType || 'none',
-                status: initialStatus,
-                platform_content: { ...(dto.platformContent || {}), is_synced: false, origin: 'webapp' },
-                scheduled_at: isScheduled ? new Date(dto.scheduledAt!).toISOString() : null,
-                created_at: new Date().toISOString(),
-                updated_at: new Date().toISOString(),
-            })
+            .insert(insertRow)
             .select()
             .single();
 
@@ -271,6 +279,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                     platform: page.platform || t.platform,
                     page_name: page.page_name,
                     status: 'pending',
+                    ...(storeId ? { store_id: storeId } : {}),
                     created_at: new Date().toISOString(),
                     updated_at: new Date().toISOString(),
                 };
@@ -297,13 +306,45 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
     }
 
     /**
-     * Update an existing post (e.g. edit draft or publish draft)
+     * Update an existing post (e.g. edit draft, edit scheduled time, or publish draft)
      */
-    async updatePost(id: string, dto: CreatePostDto) {
+    async updatePost(id: string, dto: CreatePostDto, storeId?: string) {
         const isScheduled = !!dto.scheduledAt && new Date(dto.scheduledAt) > new Date();
         const nextStatus: PostStatus = dto.action === 'publish'
             ? isScheduled ? 'scheduled' : 'queued'
             : 'draft';
+
+        // Preserve crosspost/reel metadata already stored on platform_content
+        const { data: existingRow } = await this.supabase
+            .from('social_posts')
+            .select('platform_content, store_id')
+            .eq('id', id)
+            .maybeSingle();
+
+        const existingPC = existingRow?.platform_content || {};
+        const incomingPC = dto.platformContent || {};
+        const mergedPC: Record<string, any> = {
+            ...existingPC,
+            ...incomingPC,
+            facebook: {
+                ...(existingPC.facebook || {}),
+                ...(incomingPC.facebook || {}),
+            },
+            instagram: {
+                ...(existingPC.instagram || {}),
+                ...(incomingPC.instagram || {}),
+            },
+            tiktok: {
+                ...(existingPC.tiktok || {}),
+                ...(incomingPC.tiktok || {}),
+            },
+        };
+        if (incomingPC.facebook?.title) {
+            mergedPC.reel_title = incomingPC.facebook.title;
+        }
+        if (incomingPC.facebook?.postFormat) {
+            mergedPC.post_format = incomingPC.facebook.postFormat;
+        }
 
         // 1. Update post fields
         const { data: updated, error } = await this.supabase
@@ -314,7 +355,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                 media_url: dto.mediaUrl || null,
                 media_type: dto.mediaType || 'none',
                 status: nextStatus,
-                platform_content: dto.platformContent || {},
+                platform_content: mergedPC,
                 scheduled_at: isScheduled ? new Date(dto.scheduledAt!).toISOString() : null,
                 updated_at: new Date().toISOString(),
             })
@@ -325,6 +366,8 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
         if (error) {
             throw new Error(`Failed to update post: ${error.message}`);
         }
+
+        const effectiveStoreId = storeId || existingRow?.store_id;
 
         // 2. Replace targets
         await this.supabase.from('social_post_targets').delete().eq('post_id', id);
@@ -353,6 +396,7 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                     platform: page.platform || t.platform,
                     page_name: page.page_name,
                     status: 'pending',
+                    ...(effectiveStoreId ? { store_id: effectiveStoreId } : {}),
                     created_at: new Date().toISOString(),
                     updated_at: new Date().toISOString(),
                 };
@@ -374,6 +418,61 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
             await this.executePublishing(id);
         }
 
+        return this.getPostById(id);
+    }
+
+    /**
+     * Quick reschedule or immediate publish for a draft/scheduled post (human override of AI schedule)
+     */
+    async reschedulePost(id: string, body: { scheduledAt?: string | null; publishNow?: boolean }) {
+        const { data: existing, error: fetchErr } = await this.supabase
+            .from('social_posts')
+            .select('id, status, platform_content')
+            .eq('id', id)
+            .maybeSingle();
+
+        if (fetchErr || !existing) {
+            throw new NotFoundException(`Post with ID ${id} not found`);
+        }
+
+        if (body.publishNow) {
+            await this.supabase
+                .from('social_posts')
+                .update({
+                    status: 'queued',
+                    scheduled_at: null,
+                    updated_at: new Date().toISOString(),
+                })
+                .eq('id', id);
+            await this.executePublishing(id);
+            return this.getPostById(id);
+        }
+
+        if (!body.scheduledAt) {
+            throw new BadRequestException('Please provide a valid scheduledAt timestamp or set publishNow=true.');
+        }
+
+        const nextDate = new Date(body.scheduledAt);
+        if (isNaN(nextDate.getTime()) || nextDate.getTime() <= Date.now()) {
+            throw new BadRequestException('Scheduled time must be in the future.');
+        }
+
+        const updatedPC = {
+            ...(existing.platform_content || {}),
+            schedule_edited_by_human: true,
+        };
+
+        const { error } = await this.supabase
+            .from('social_posts')
+            .update({
+                status: 'scheduled',
+                scheduled_at: nextDate.toISOString(),
+                platform_content: updatedPC,
+                updated_at: new Date().toISOString(),
+            })
+            .eq('id', id);
+
+        if (error) throw new Error(`Failed to reschedule post: ${error.message}`);
         return this.getPostById(id);
     }
 
@@ -491,12 +590,21 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
 
                 let result;
                 if (target.platform === 'facebook') {
+                    const publishAsReel =
+                        post.media_type === 'video' &&
+                        (custom?.postFormat === 'reel' ||
+                            post.platform_content?.post_format === 'reel' ||
+                            post.platform_content?.auto_crosspost === true);
+                    const reelTitle = custom?.title || post.platform_content?.reel_title || undefined;
+
                     result = await this.fbPublisher.publish({
                         pageId: page.page_id,
                         accessToken: page.access_token,
                         caption: fullText,
+                        title: reelTitle,
                         mediaUrl: post.media_url,
                         mediaType: post.media_type,
+                        publishAsReel,
                     });
                 } else if (target.platform === 'instagram') {
                     result = await this.igPublisher.publish({
@@ -644,6 +752,25 @@ export class PublishingService implements OnModuleInit, OnModuleDestroy {
                     const liveIds = new Set<string>();
                     const livePermalinks: string[] = [];
                     const liveCaptions: string[] = [];
+
+                    // Also include published Facebook Reels IDs so Reels aren't falsely marked deleted during feed verification
+                    try {
+                        const reelsRes = await axios.get(`https://graph.facebook.com/v21.0/${page.page_id}/video_reels`, {
+                            params: {
+                                fields: 'id,description,permalink_url',
+                                limit: 50,
+                                access_token: page.access_token,
+                            },
+                            timeout: 15000,
+                        });
+                        for (const r of reelsRes.data?.data || []) {
+                            if (r.id) liveIds.add(String(r.id));
+                            if (r.permalink_url) livePermalinks.push(r.permalink_url);
+                            if (r.description) liveCaptions.push(r.description);
+                        }
+                    } catch {
+                        // Best-effort reels verification
+                    }
 
                     for (const fp of fbPosts) {
                         const rawId = fp.id;

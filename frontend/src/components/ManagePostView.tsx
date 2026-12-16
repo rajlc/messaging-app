@@ -8,10 +8,19 @@ import {
     X, Calendar, Hash, Globe,
     Loader2, RefreshCw,
     Image as ImageIcon, Film, Play, Sparkles, Target, Check, Info,
-    Download, ExternalLink, Copy, Eye, Search, Repeat, ChevronDown
+    Download, ExternalLink, Copy, Eye, Search, Repeat, ChevronDown, Settings
 } from 'lucide-react';
 import { ArrowLeft } from 'lucide-react';
 import AiPostGeneratorModal from '@/components/AiPostGeneratorModal';
+import TikTokCrosspostSettingsModal, { TikTokCrosspostConfig } from '@/components/TikTokCrosspostSettingsModal';
+
+function toLocalDateTimeInput(iso?: string | null): string {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 async function downloadMedia(url: string, defaultName?: string) {
     try {
@@ -57,6 +66,8 @@ interface ConnectedPage {
 interface PlatformContent {
     caption: string;
     hashtags: string;
+    title?: string;
+    postFormat?: 'video' | 'reel';
 }
 
 interface TargetPage {
@@ -287,8 +298,8 @@ function PlatformEditor({ platform, content, onChange, mediaType, baseCaption, b
                     {useCustom ? 'Custom content for this platform' : 'Using shared caption & hashtags'}
                 </span>
                 <button onClick={() => {
-                    if (!useCustom) { setUseCustom(true); onChange({ caption: baseCaption, hashtags: baseHashtags }); }
-                    else { setUseCustom(false); onChange({ caption: baseCaption, hashtags: baseHashtags }); }
+                    if (!useCustom) { setUseCustom(true); onChange({ ...content, caption: baseCaption, hashtags: baseHashtags }); }
+                    else { setUseCustom(false); onChange({ ...content, caption: baseCaption, hashtags: baseHashtags }); }
                 }} className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${useCustom ? 'bg-indigo-500' : 'bg-slate-300 dark:bg-slate-600'}`}>
                     <span className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transform transition-transform ${useCustom ? 'translate-x-4' : 'translate-x-0.5'}`} />
                 </button>
@@ -315,6 +326,51 @@ function PlatformEditor({ platform, content, onChange, mediaType, baseCaption, b
                     placeholder="#hashtag1 #hashtag2"
                     className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-100 placeholder-slate-400 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-400/10 outline-none transition-all" />
             </div>
+            {platform === 'facebook' && mediaType === 'video' && (
+                <div className="border border-blue-200 dark:border-blue-800/60 bg-blue-50/40 dark:bg-blue-950/20 rounded-xl p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-blue-700 dark:text-blue-300 uppercase tracking-wide flex items-center gap-1.5">
+                            <Film size={12} /> Facebook Video Format
+                        </p>
+                        <div className="inline-flex rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-0.5 text-xs font-semibold">
+                            <button
+                                type="button"
+                                onClick={() => onChange({ ...content, postFormat: 'reel' })}
+                                className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                                    (content.postFormat || 'reel') === 'reel'
+                                        ? 'bg-blue-600 text-white shadow-xs'
+                                        : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                            >
+                                Facebook Reel
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => onChange({ ...content, postFormat: 'video' })}
+                                className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                                    content.postFormat === 'video'
+                                        ? 'bg-blue-600 text-white shadow-xs'
+                                        : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                            >
+                                Regular Video
+                            </button>
+                        </div>
+                    </div>
+                    <div>
+                        <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1 block">
+                            Facebook Reel Title (Optional)
+                        </label>
+                        <input
+                            type="text"
+                            value={content.title || ''}
+                            onChange={(e) => onChange({ ...content, title: e.target.value })}
+                            placeholder="Catchy Facebook Reel title…"
+                            className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-800 dark:text-slate-100 outline-none focus:border-blue-400"
+                        />
+                    </div>
+                </div>
+            )}
             {platform === 'tiktok' && mediaType !== 'none' && (
                 <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-3 space-y-2">
                     <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">TikTok Options</p>
@@ -434,17 +490,53 @@ function PostDetailsModal({
     onEdit,
     onReuse,
     onDelete,
+    onUpdated,
 }: {
     post: Post;
     onClose: () => void;
     onEdit: () => void;
     onReuse: () => void;
     onDelete: () => void;
+    onUpdated: () => void;
 }) {
     const [copied, setCopied] = useState(false);
     const [downloading, setDownloading] = useState(false);
     const [deleting, setDeleting] = useState(false);
+    const [rescheduleVal, setRescheduleVal] = useState(toLocalDateTimeInput(post.scheduled_at));
+    const [rescheduling, setRescheduling] = useState(false);
+    const [rescheduleErr, setRescheduleErr] = useState('');
     const isSyncedPost = (post.platform_content as any)?.is_synced === true || (post.platform_content as any)?.origin === 'platform_sync';
+    const isAutoReel = (post.platform_content as any)?.auto_crosspost === true || (post.platform_content as any)?.post_format === 'reel' || (post.platform_content as any)?.facebook?.postFormat === 'reel';
+    const reelTitle = (post.platform_content as any)?.facebook?.title || (post.platform_content as any)?.reel_title || '';
+    const aiScheduleReason = (post.platform_content as any)?.ai_schedule_reason || '';
+    const videoWarning = (post.platform_content as any)?.video_download_warning || '';
+    const sourceTikTokAccount = (post.platform_content as any)?.source_tiktok_account || '';
+
+    const handleQuickReschedule = async (publishNow = false) => {
+        setRescheduleErr('');
+        if (!publishNow && !rescheduleVal) {
+            setRescheduleErr('Select a future date & time first.');
+            return;
+        }
+        setRescheduling(true);
+        try {
+            const res = await fetch(`${API_URL}/api/publish/${post.id}/reschedule`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
+                body: JSON.stringify(
+                    publishNow
+                        ? { publishNow: true }
+                        : { scheduledAt: new Date(rescheduleVal).toISOString() }
+                ),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.message || 'Failed to update schedule');
+            onUpdated();
+        } catch (err: any) {
+            setRescheduleErr(err.message || 'Failed to update schedule');
+            setRescheduling(false);
+        }
+    };
 
     const handleCopy = () => {
         const text = [post.caption, (post.hashtags || []).join(' ')].filter(Boolean).join('\n\n');
@@ -526,6 +618,85 @@ function PostDetailsModal({
                     {/* Post Details & Accounts */}
                     <div className="space-y-4 flex flex-col justify-between">
                         <div className="space-y-4">
+                            {/* Auto-Crosspost & Reel Info */}
+                            {(isAutoReel || sourceTikTokAccount || videoWarning) && (
+                                <div className="space-y-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        {isAutoReel && (
+                                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300">
+                                                <Film size={11} /> Facebook Reel
+                                            </span>
+                                        )}
+                                        {sourceTikTokAccount && (
+                                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                                                <Sparkles size={11} /> Auto from TikTok: {sourceTikTokAccount}
+                                            </span>
+                                        )}
+                                    </div>
+                                    {reelTitle && (
+                                        <div className="rounded-xl bg-blue-50/70 dark:bg-blue-950/25 border border-blue-200/70 dark:border-blue-800/50 px-3 py-2">
+                                            <span className="text-[10px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 block">
+                                                Facebook Reel Title
+                                            </span>
+                                            <p className="text-xs font-bold text-slate-800 dark:text-slate-100 mt-0.5">{reelTitle}</p>
+                                        </div>
+                                    )}
+                                    {videoWarning && (
+                                        <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-3 py-2 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2">
+                                            <AlertCircle size={14} className="mt-0.5 flex-shrink-0" />
+                                            <span>{videoWarning}</span>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            {/* AI Smart Schedule & Human Override Box */}
+                            {(post.status === 'scheduled' || post.status === 'draft') && (
+                                <div className="rounded-2xl border border-violet-200/80 dark:border-violet-800/50 bg-violet-50/50 dark:bg-violet-950/20 p-3.5 space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[11px] font-bold uppercase tracking-wider text-violet-700 dark:text-violet-300 flex items-center gap-1.5">
+                                            <Calendar size={12} /> {post.status === 'scheduled' ? 'Schedule Time (Editable)' : 'Schedule or Publish Now'}
+                                        </span>
+                                        {post.scheduled_at && (
+                                            <span className="text-[11px] font-bold text-violet-600 dark:text-violet-400">
+                                                {fmtDate(post.scheduled_at)}
+                                            </span>
+                                        )}
+                                    </div>
+                                    {aiScheduleReason && (
+                                        <p className="text-[11px] text-violet-700 dark:text-violet-300 bg-white/70 dark:bg-slate-900/50 rounded-xl px-2.5 py-1.5 border border-violet-200/60 dark:border-violet-800/40">
+                                            ✨ <b>AI Timing Insight:</b> {aiScheduleReason}
+                                        </p>
+                                    )}
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <input
+                                            type="datetime-local"
+                                            value={rescheduleVal}
+                                            onChange={(e) => setRescheduleVal(e.target.value)}
+                                            min={toLocalDateTimeInput(new Date().toISOString())}
+                                            className="flex-1 min-w-[180px] bg-white dark:bg-slate-900 border border-violet-200 dark:border-violet-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-100 outline-none focus:border-violet-500"
+                                        />
+                                        <button
+                                            type="button"
+                                            disabled={rescheduling}
+                                            onClick={() => handleQuickReschedule(false)}
+                                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-violet-600 hover:bg-violet-700 text-white disabled:opacity-50 cursor-pointer"
+                                        >
+                                            {rescheduling ? 'Saving…' : 'Update Time'}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={rescheduling}
+                                            onClick={() => handleQuickReschedule(true)}
+                                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 cursor-pointer"
+                                        >
+                                            Publish Now
+                                        </button>
+                                    </div>
+                                    {rescheduleErr && <p className="text-[11px] text-red-600 font-semibold">{rescheduleErr}</p>}
+                                </div>
+                            )}
+
                             {/* Caption */}
                             <div>
                                 <div className="flex items-center justify-between mb-1.5">
@@ -591,6 +762,8 @@ function PostDetailsModal({
                                                             ? `https://instagram.com/p/${target.platform_post_id}`
                                                             : target.platform === 'tiktok'
                                                             ? `https://www.tiktok.com/@${target.page_name}`
+                                                            : isAutoReel
+                                                            ? `https://www.facebook.com/reel/${target.platform_post_id.includes('_') ? target.platform_post_id.split('_')[1] : target.platform_post_id}`
                                                             : `https://facebook.com/${target.platform_post_id}`
                                                     }
                                                         target="_blank" rel="noopener noreferrer"
@@ -622,7 +795,7 @@ function PostDetailsModal({
                                 <Repeat size={13} /> Reuse Post
                             </button>
 
-                            {(post.status === 'draft' || post.status === 'failed') && (
+                            {(post.status === 'draft' || post.status === 'failed' || post.status === 'scheduled') && (
                                 <button onClick={onEdit}
                                     className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-50 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 transition-all">
                                     <Edit3 size={13} /> Edit
@@ -744,10 +917,31 @@ function PostCard({
                     )}
                 </div>
 
-                {/* Status Badge below Time and Date */}
-                <div className="pt-0.5">
+                {/* Status Badge + Reel / AI Crosspost Tags below Time and Date */}
+                <div className="pt-0.5 flex items-center gap-1.5 flex-wrap">
                     <StatusBadge status={post.status} />
+                    {((post.platform_content as any)?.post_format === 'reel' || (post.platform_content as any)?.facebook?.postFormat === 'reel') && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-300 border border-blue-200/70 dark:border-blue-800/50">
+                            <Film size={10} /> FB Reel
+                        </span>
+                    )}
+                    {(post.platform_content as any)?.auto_crosspost && (
+                        <span
+                            title={(post.platform_content as any)?.ai_schedule_reason || `Auto-synced from TikTok (${(post.platform_content as any)?.source_tiktok_account || ''})`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/50"
+                        >
+                            <Sparkles size={10} /> AI TikTok
+                        </span>
+                    )}
                 </div>
+                {(post.platform_content as any)?.ai_schedule_reason && post.status === 'scheduled' && (
+                    <p
+                        title={(post.platform_content as any).ai_schedule_reason}
+                        className="text-[11px] text-violet-600 dark:text-violet-400 line-clamp-1"
+                    >
+                        ✨ {(post.platform_content as any).ai_schedule_reason}
+                    </p>
+                )}
             </div>
 
             {/* COLUMN 3: Published Accounts in Row Wise */}
@@ -788,6 +982,15 @@ function PostCard({
                 >
                     <Eye size={12} /> View
                 </button>
+                {(post.status === 'draft' || post.status === 'scheduled' || post.status === 'failed') && (
+                    <button
+                        onClick={onEdit}
+                        className="w-full inline-flex items-center justify-center gap-1 py-1 px-2.5 rounded-lg text-xs font-semibold bg-violet-50 dark:bg-violet-900/30 text-violet-600 dark:text-violet-400 hover:bg-violet-100 dark:hover:bg-violet-900/50 transition-all active:scale-95 shadow-2xs"
+                        title="Edit caption, title, or schedule time"
+                    >
+                        <Edit3 size={12} /> Edit
+                    </button>
+                )}
                 <button
                     onClick={onReuse}
                     className="w-full inline-flex items-center justify-center gap-1 py-1 px-2.5 rounded-lg text-xs font-semibold bg-slate-100 dark:bg-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-600 transition-all active:scale-95 shadow-2xs"
@@ -828,8 +1031,9 @@ function PostCard({
                         post.targets.filter(t => t.status === 'success').map(t => {
                             const m = getPlatformMeta(t.platform);
                             const fbId = t.platform_post_id?.includes('_') ? t.platform_post_id.split('_')[1] : t.platform_post_id;
+                            const isFbReel = (post.platform_content as any)?.post_format === 'reel' || (post.platform_content as any)?.facebook?.postFormat === 'reel';
                             const liveUrl = t.platform === 'facebook'
-                                ? `https://facebook.com/${fbId}`
+                                ? (isFbReel ? `https://www.facebook.com/reel/${fbId}` : `https://facebook.com/${fbId}`)
                                 : t.platform === 'instagram'
                                 ? `https://www.instagram.com/p/${t.platform_post_id}`
                                 : `https://www.tiktok.com/@${t.page_name}`;
@@ -866,7 +1070,7 @@ function ComposerPanel({ pages, editPost, isReusing, onClose, onSaved }: {
     const [hashtags, setHashtags] = useState(editPost?.hashtags?.join(' ') || '');
     const [mediaUrl, setMediaUrl] = useState(editPost?.media_url || '');
     const [mediaType, setMediaType] = useState<MediaType>(editPost?.media_type || 'none');
-    const [scheduledAt, setScheduledAt] = useState(editPost?.scheduled_at ? editPost.scheduled_at.slice(0, 16) : '');
+    const [scheduledAt, setScheduledAt] = useState(toLocalDateTimeInput(editPost?.scheduled_at));
     const [enableSchedule, setEnableSchedule] = useState(!!editPost?.scheduled_at);
 
     // Track which page IDs are already successfully published for this post
@@ -895,11 +1099,24 @@ function ComposerPanel({ pages, editPost, isReusing, onClose, onSaved }: {
             .filter((t): t is TargetPage => t !== null);
     });
     const [mediaLoadError, setMediaLoadError] = useState(false);
-    const [platformContent, setPlatformContent] = useState<Record<Platform, PlatformContent>>({
-        facebook:  { caption: caption, hashtags: hashtags },
-        instagram: { caption: caption, hashtags: hashtags },
-        tiktok:    { caption: caption, hashtags: hashtags },
-        ...(editPost?.platformContent || {}),
+    const [platformContent, setPlatformContent] = useState<Record<Platform, PlatformContent>>(() => {
+        const existingPC: any = editPost?.platform_content || editPost?.platformContent || {};
+        return {
+            facebook: {
+                caption: existingPC.facebook?.caption ?? caption,
+                hashtags: existingPC.facebook?.hashtags ?? hashtags,
+                title: existingPC.facebook?.title || existingPC.reel_title || '',
+                postFormat: existingPC.facebook?.postFormat || (existingPC.post_format === 'reel' ? 'reel' : 'reel'),
+            },
+            instagram: {
+                caption: existingPC.instagram?.caption ?? caption,
+                hashtags: existingPC.instagram?.hashtags ?? hashtags,
+            },
+            tiktok: {
+                caption: existingPC.tiktok?.caption ?? caption,
+                hashtags: existingPC.tiktok?.hashtags ?? hashtags,
+            },
+        };
     });
     const [activeTab, setActiveTab] = useState<'shared' | Platform>('shared');
     const [saving, setSaving] = useState(false);
@@ -1028,7 +1245,7 @@ function ComposerPanel({ pages, editPost, isReusing, onClose, onSaved }: {
                             <>
                                 <input type="datetime-local" value={scheduledAt}
                                     onChange={e => setScheduledAt(e.target.value)}
-                                    min={new Date().toISOString().slice(0, 16)}
+                                    min={toLocalDateTimeInput(new Date().toISOString())}
                                     className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-700 dark:text-slate-200 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-400/10 transition-all" />
                                 {scheduledAt && (
                                     <p className="text-xs text-violet-600 dark:text-violet-400 mt-1.5 flex items-center gap-1">
@@ -1208,6 +1425,10 @@ export default function ManagePostView() {
     const [filterPageId, setFilterPageId] = useState<string>('all');
     const [searchQuery, setSearchQuery] = useState('');
     const [syncing, setSyncing] = useState(false);
+    const [showCrosspostSettings, setShowCrosspostSettings] = useState(false);
+    const [crosspostConfig, setCrosspostConfig] = useState<TikTokCrosspostConfig | null>(null);
+    const [syncingTikTokAuto, setSyncingTikTokAuto] = useState(false);
+    const [tiktokSyncBanner, setTiktokSyncBanner] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
 
     // ── Keep Render backend awake & pre-warm before scheduled posts fire ──
     const scheduledTimes = useMemo(
@@ -1251,20 +1472,63 @@ export default function ManagePostView() {
     const fetchData = useCallback(async () => {
         setLoading(true);
         try {
-            const [postsRes, pagesRes] = await Promise.all([
+            const [postsRes, pagesRes, cpRes] = await Promise.all([
                 fetch(`${API_URL}/api/publish`, { headers: { Authorization: `Bearer ${getToken()}` } }),
                 fetch(`${API_URL}/api/pages`, { headers: { Authorization: `Bearer ${getToken()}` } }),
+                fetch(`${API_URL}/api/publish/tiktok-crosspost/settings`, { headers: { Authorization: `Bearer ${getToken()}` } }),
             ]);
             const postsData = postsRes.ok ? await postsRes.json() : { posts: [] };
             const pagesData = pagesRes.ok ? await pagesRes.json() : [];
             setPosts(Array.isArray(postsData) ? postsData : postsData.posts || []);
             setPages(Array.isArray(pagesData) ? pagesData : pagesData.pages || []);
+            if (cpRes.ok) {
+                const cpData = await cpRes.json();
+                if (cpData?.config) setCrosspostConfig(cpData.config);
+            }
         } catch (e) {
             console.error('ManagePostView fetch error:', e);
         } finally {
             setLoading(false);
         }
     }, []);
+
+    const handleSyncTikTokAuto = async () => {
+        setSyncingTikTokAuto(true);
+        setTiktokSyncBanner(null);
+        try {
+            const res = await fetch(`${API_URL}/api/publish/tiktok-crosspost/sync-now`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${getToken()}`,
+                },
+                body: JSON.stringify({ mode: 'new' }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data.success) {
+                throw new Error(data.message || 'TikTok auto-sync failed');
+            }
+            const r = data.result;
+            await fetchData();
+            if (r.createdPosts > 0) {
+                setTiktokSyncBanner({
+                    type: 'success',
+                    text: `TikTok → FB Reel sync done: created ${r.createdPosts} Reel post(s) from ${r.foundNewVideos} new TikTok video(s).`,
+                });
+            } else if (r.errors?.length > 0) {
+                setTiktokSyncBanner({ type: 'error', text: r.errors[0] });
+            } else {
+                setTiktokSyncBanner({
+                    type: 'info',
+                    text: `Checked ${r.checkedAccounts} mapped TikTok account(s) — no new TikTok videos yet. Open Settings (⚙️) to map accounts or run "Test Latest Video".`,
+                });
+            }
+        } catch (err: any) {
+            setTiktokSyncBanner({ type: 'error', text: err.message || 'TikTok auto-sync failed' });
+        } finally {
+            setSyncingTikTokAuto(false);
+        }
+    };
 
     useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -1370,6 +1634,34 @@ export default function ManagePostView() {
                 </div>
 
                 <div className="flex items-center gap-2 flex-shrink-0">
+                    {/* Sync TikTok Automatic (1-Hr Cron + 1-Click Trigger) */}
+                    <button
+                        onClick={handleSyncTikTokAuto}
+                        disabled={syncingTikTokAuto}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all border cursor-pointer disabled:opacity-50 ${
+                            crosspostConfig?.enabled
+                                ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 border-emerald-200 dark:border-emerald-800/60'
+                                : 'text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-700/70 hover:bg-slate-200 border-slate-200 dark:border-slate-600'
+                        }`}
+                        title={
+                            crosspostConfig?.enabled
+                                ? `Auto-Sync Cron ON (every ${crosspostConfig.intervalMinutes || 60} min • mode: ${crosspostConfig.publishMode}). Click to check TikTok now.`
+                                : 'Click to check mapped TikTok accounts for new videos & create Facebook Reels (configure 1-hr cron in Settings ⚙️)'
+                        }
+                    >
+                        <span
+                            className={`w-2 h-2 rounded-full flex-shrink-0 ${
+                                syncingTikTokAuto
+                                    ? 'bg-indigo-500 animate-ping'
+                                    : crosspostConfig?.enabled
+                                    ? 'bg-emerald-500 animate-pulse'
+                                    : 'bg-slate-400'
+                            }`}
+                        />
+                        <TikTokIcon size={12} />
+                        <span>{syncingTikTokAuto ? 'Syncing TikTok…' : 'Sync TikTok Auto'}</span>
+                    </button>
+
                     <button onClick={handleSync} disabled={syncing}
                         className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-all border border-indigo-200/50 dark:border-indigo-800/40 disabled:opacity-50"
                         title={
@@ -1390,12 +1682,63 @@ export default function ManagePostView() {
                                 : 'Sync Live Posts'}
                         </span>
                     </button>
+
+                    {/* Manage Post Settings Gear Icon (Cross-Account Mapping, AI Instruction, Draft/Publish/Schedule) */}
+                    <button
+                        onClick={() => setShowCrosspostSettings(true)}
+                        className="relative p-2 rounded-xl text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-700/70 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-900/40 dark:hover:text-indigo-300 border border-slate-200/80 dark:border-slate-600 transition-all cursor-pointer"
+                        title="Manage Post Settings: Cross-Account Mapping (TikTok → FB Reels), AI Instructions, Draft/Publish/Schedule"
+                    >
+                        <Settings size={16} />
+                        {crosspostConfig?.enabled && (
+                            <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-slate-800" />
+                        )}
+                    </button>
+
                     <button onClick={() => { setEditPost(null); setIsReusing(false); setView('compose'); }}
                         className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl text-sm font-bold shadow-lg shadow-indigo-500/25 active:scale-[0.98] transition-all">
                         <Plus size={16} /> New Post
                     </button>
                 </div>
             </div>
+
+            {/* TikTok Auto-Sync Status Toast Banner */}
+            {tiktokSyncBanner && (
+                <div
+                    className={`px-6 py-2.5 text-xs font-semibold flex items-center justify-between gap-3 border-b flex-shrink-0 ${
+                        tiktokSyncBanner.type === 'success'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                            : tiktokSyncBanner.type === 'error'
+                            ? 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border-red-200 dark:border-red-800'
+                            : 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                    }`}
+                >
+                    <div className="flex items-center gap-2">
+                        {tiktokSyncBanner.type === 'success' ? (
+                            <CheckCircle2 size={14} />
+                        ) : tiktokSyncBanner.type === 'error' ? (
+                            <AlertCircle size={14} />
+                        ) : (
+                            <Info size={14} />
+                        )}
+                        <span>{tiktokSyncBanner.text}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <button
+                            onClick={() => setShowCrosspostSettings(true)}
+                            className="underline font-bold cursor-pointer"
+                        >
+                            Open Settings
+                        </button>
+                        <button
+                            onClick={() => setTiktokSyncBanner(null)}
+                            className="p-0.5 rounded hover:bg-black/10 cursor-pointer"
+                        >
+                            <X size={13} />
+                        </button>
+                    </div>
+                </div>
+            )}
 
             {/* Filter bar */}
             <div className="bg-white dark:bg-slate-800 border-b border-gray-200 dark:border-slate-700 px-6 py-2.5 flex items-center gap-3 flex-shrink-0 flex-wrap">
@@ -1562,8 +1905,21 @@ export default function ManagePostView() {
                         setViewPost(null);
                         fetchData();
                     }}
+                    onUpdated={() => {
+                        setViewPost(null);
+                        fetchData();
+                    }}
                 />
             )}
+
+            {/* TikTok → Facebook Reel Auto-Sync Settings Popup */}
+            <TikTokCrosspostSettingsModal
+                isOpen={showCrosspostSettings}
+                onClose={() => setShowCrosspostSettings(false)}
+                pages={pages}
+                onSaved={(cfg) => setCrosspostConfig(cfg)}
+                onSynced={() => fetchData()}
+            />
         </div>
     );
 }

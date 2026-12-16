@@ -116,6 +116,10 @@ export class TikTokAuthController {
             const accessToken = tokenData.access_token;
             const openId = tokenData.open_id;
             const refreshToken = tokenData.refresh_token;
+            const expiresInSec = Number(tokenData.expires_in) || 86400;
+            const refreshExpiresInSec = Number(tokenData.refresh_expires_in) || 365 * 86400;
+            const tokenExpiresAt = new Date(Date.now() + expiresInSec * 1000).toISOString();
+            const refreshExpiresAt = new Date(Date.now() + refreshExpiresInSec * 1000).toISOString();
 
             if (!accessToken) {
                 const apiErr = raw.error_description || raw.message || 'No access token returned by TikTok';
@@ -161,6 +165,8 @@ export class TikTokAuthController {
                     access_token: accessToken,
                     tiktok_open_id: openId,
                     tiktok_refresh_token: refreshToken,
+                    tiktok_token_expires_at: tokenExpiresAt,
+                    tiktok_refresh_expires_at: refreshExpiresAt,
                     platform: 'tiktok',
                     updated_at: new Date().toISOString()
                 }).eq('id', existing.id);
@@ -173,6 +179,8 @@ export class TikTokAuthController {
                     access_token: accessToken,
                     tiktok_open_id: openId,
                     tiktok_refresh_token: refreshToken,
+                    tiktok_token_expires_at: tokenExpiresAt,
+                    tiktok_refresh_expires_at: refreshExpiresAt,
                     platform: 'tiktok',
                     created_at: new Date().toISOString(),
                     updated_at: new Date().toISOString()

@@ -668,4 +668,491 @@ export class AiService {
             hashtags
         };
     }
+
+    /* ─── Store-aware Setting Resolver (falls back to global setting if store setting is empty) ─── */
+    private async resolveSetting(key: string, storeId?: string): Promise<string | null> {
+        if (storeId) {
+            const val = await this.settingsService.getSetting(key, storeId);
+            if (val !== null && val !== '') return val;
+        }
+        return await this.settingsService.getSetting(key);
+    }
+
+    /**
+     * Return active AI Provider & Model configured in Settings -> AI & Messages -> AI Agent
+     */
+    async getActiveAiConfig(storeId?: string): Promise<{
+        provider: 'gemini' | 'openai';
+        model: string;
+        hasApiKey: boolean;
+    }> {
+        const providerRaw = (await this.resolveSetting('ai_provider', storeId)) || 'gemini';
+        const provider: 'gemini' | 'openai' = providerRaw === 'openai' ? 'openai' : 'gemini';
+        if (provider === 'gemini') {
+            const key = await this.resolveSetting('gemini_api_key', storeId);
+            const model = (await this.resolveSetting('gemini_model', storeId)) || 'gemini-3.5-flash-lite';
+            return { provider, model, hasApiKey: Boolean(key && key.trim()) };
+        } else {
+            const key = await this.resolveSetting('openai_api_key', storeId);
+            const model = (await this.resolveSetting('openai_model', storeId)) || 'gpt-4o-mini';
+            return { provider, model, hasApiKey: Boolean(key && key.trim()) };
+        }
+    }
+
+    /**
+     * Unified JSON-oriented AI call using the AI Provider & Model from Settings -> AI & Messages -> AI Agent
+     */
+    private async callConfiguredAiForJson(params: {
+        systemPrompt: string;
+        userPrompt: string;
+        imageBase64?: string;
+        imageMimeType?: string;
+        storeId?: string;
+        maxTokens?: number;
+    }): Promise<{ raw: string | null; provider: 'gemini' | 'openai'; model: string; error?: string }> {
+        const cfg = await this.getActiveAiConfig(params.storeId);
+        const maxTokens = params.maxTokens || 1200;
+
+        if (!cfg.hasApiKey) {
+            return {
+                raw: null,
+                provider: cfg.provider,
+                model: cfg.model,
+                error: `${cfg.provider === 'gemini' ? 'Gemini' : 'OpenAI'} API key is not configured in Settings → AI & Messages → AI Agent.`,
+            };
+        }
+
+        if (cfg.provider === 'gemini') {
+            const geminiKey = (await this.resolveSetting('gemini_api_key', params.storeId))!;
+            const tryModels = Array.from(new Set([cfg.model, 'gemini-flash-latest']));
+            let lastErr = '';
+
+            for (const model of tryModels) {
+                try {
+                    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`;
+                    const parts: any[] = [];
+                    if (params.imageBase64) {
+                        parts.push({
+                            inlineData: {
+                                mimeType: params.imageMimeType || 'image/jpeg',
+                                data: params.imageBase64,
+                            },
+                        });
+                    }
+                    parts.push({ text: params.userPrompt });
+
+                    const res = await axios.post(
+                        url,
+                        {
+                            contents: [{ role: 'user', parts }],
+                            systemInstruction: { parts: [{ text: params.systemPrompt }] },
+                            generationConfig: {
+                                maxOutputTokens: maxTokens,
+                                temperature: 0.7,
+                                responseMimeType: 'application/json',
+                            },
+                        },
+                        {
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'x-goog-api-key': geminiKey,
+                            },
+                            timeout: 60000,
+                        }
+                    );
+
+                    const resParts = res.data?.candidates?.[0]?.content?.parts || [];
+                    const textParts = resParts.filter((p: any) => p.text && !p.thought);
+                    const raw = textParts.map((p: any) => p.text).join('\n') || resParts[0]?.text || null;
+                    if (raw) {
+                        return { raw: raw.trim(), provider: 'gemini', model };
+                    }
+                } catch (err: any) {
+                    lastErr = err.response?.data?.error?.message || err.message;
+                    this.logger.warn(`[AI/Crosspost/Gemini] Model "${model}" failed: ${lastErr}`);
+                }
+            }
+            return { raw: null, provider: 'gemini', model: cfg.model, error: lastErr || 'Gemini returned empty output' };
+        } else {
+            const apiKey = (await this.resolveSetting('openai_api_key', params.storeId))!;
+            const tryModels = Array.from(new Set([cfg.model, 'gpt-4o-mini']));
+            let lastErr = '';
+
+            for (const model of tryModels) {
+                try {
+                    const userContent: any[] = [];
+                    if (params.imageBase64) {
+                        userContent.push({
+                            type: 'image_url',
+                            image_url: {
+                                url: `data:${params.imageMimeType || 'image/jpeg'};base64,${params.imageBase64}`,
+                            },
+                        });
+                    }
+                    userContent.push({ type: 'text', text: params.userPrompt });
+
+                    const res = await axios.post(
+                        'https://api.openai.com/v1/chat/completions',
+                        {
+                            model,
+                            messages: [
+                                { role: 'system', content: params.systemPrompt },
+                                { role: 'user', content: params.imageBase64 ? userContent : params.userPrompt },
+                            ],
+                            response_format: { type: 'json_object' },
+                            max_tokens: maxTokens,
+                            temperature: 0.7,
+                        },
+                        {
+                            headers: { Authorization: `Bearer ${apiKey}` },
+                            timeout: 45000,
+                        }
+                    );
+                    const raw = res.data?.choices?.[0]?.message?.content || null;
+                    if (raw) {
+                        return { raw: raw.trim(), provider: 'openai', model };
+                    }
+                } catch (err: any) {
+                    lastErr = err.response?.data?.error?.message || err.message;
+                    this.logger.warn(`[AI/Crosspost/OpenAI] Model "${model}" failed: ${lastErr}`);
+                }
+            }
+            return { raw: null, provider: 'openai', model: cfg.model, error: lastErr || 'OpenAI returned empty output' };
+        }
+    }
+
+    /**
+     * Generate a fresh Facebook Reel Title, Caption & Hashtags from a synced TikTok video
+     * using the AI Provider & Model configured in Settings -> AI & Messages -> AI Agent.
+     */
+    async generateFacebookReelFromTikTok(params: {
+        tiktokTitle?: string;
+        tiktokCaption?: string;
+        tiktokAccountName: string;
+        targetFacebookPages: string[];
+        coverImageUrl?: string;
+        customInstructions?: string;
+        storeId?: string;
+    }): Promise<{
+        success: boolean;
+        title: string;
+        caption: string;
+        hashtags: string;
+        provider: 'gemini' | 'openai';
+        model: string;
+        message?: string;
+    }> {
+        const defaultInstructions =
+            'Create an engaging, fresh Facebook Reel title, caption, and relevant hashtags tailored for Facebook audiences in Nepal. Rewrite the TikTok caption so it feels native to Facebook Reels (never mention TikTok or #fyp / #tiktok). Keep the hook catchy, clear, and sales-friendly with a strong Call-To-Action.';
+        const userInstructions =
+            params.customInstructions?.trim() ||
+            (await this.resolveSetting('post_generation_instructions', params.storeId)) ||
+            defaultInstructions;
+
+        // Best-effort fetch of video cover image so vision-capable models can inspect the product
+        let imageBase64: string | undefined;
+        let imageMimeType = 'image/jpeg';
+        if (params.coverImageUrl) {
+            try {
+                const imgRes = await axios.get(params.coverImageUrl, {
+                    responseType: 'arraybuffer',
+                    timeout: 15000,
+                });
+                const ct = String(imgRes.headers['content-type'] || '');
+                if (ct.startsWith('image/')) {
+                    imageBase64 = Buffer.from(imgRes.data).toString('base64');
+                    imageMimeType = ct.split(';')[0];
+                }
+            } catch (e: any) {
+                this.logger.debug(`[AI/TikTok->FB] Could not fetch cover image for vision: ${e.message}`);
+            }
+        }
+
+        const systemPrompt = `${userInstructions}
+
+IMPORTANT RULES FOR FACEBOOK REELS:
+1. You are adapting a TikTok video to publish as a Facebook Reel on Facebook Page(s): ${params.targetFacebookPages.join(', ')}.
+2. Create a DIFFERENT, catchy Facebook Reel title and fresh Facebook caption — do NOT copy the TikTok text word-for-word, and remove TikTok-specific tags like #fyp, #foryou, #tiktok, #tiktoknepal.
+3. Preserve important factual details like product name, prices (e.g., Rs. 500), phone/WhatsApp numbers, or offers if present in the original text.
+4. Return ONLY a clean JSON object with this exact structure (no markdown code blocks):
+{
+  "reel_title": "Short catchy Facebook Reel title (max 80 chars, no hashtags)",
+  "caption": "Engaging Facebook Reel caption following the user's instructions (without hashtags at the end)",
+  "hashtags": "#FacebookReels #Reels #tag3 #tag4 #tag5 #tag6"
+}`;
+
+        const userPrompt = [
+            `Source TikTok Account: ${params.tiktokAccountName}`,
+            `Target Facebook Page(s): ${params.targetFacebookPages.join(', ')}`,
+            params.tiktokTitle ? `Original TikTok Title: ${params.tiktokTitle}` : '',
+            params.tiktokCaption ? `Original TikTok Caption: ${params.tiktokCaption}` : '',
+            imageBase64 ? 'The video thumbnail/cover image is attached for visual context.' : '',
+            'Generate a fresh, high-converting Facebook Reel title, caption, and hashtags now.',
+        ]
+            .filter(Boolean)
+            .join('\n');
+
+        const aiRes = await this.callConfiguredAiForJson({
+            systemPrompt,
+            userPrompt,
+            imageBase64,
+            imageMimeType,
+            storeId: params.storeId,
+            maxTokens: 1200,
+        });
+
+        if (!aiRes.raw) {
+            // Safe fallback so sync never breaks completely
+            const cleanedCaption = (params.tiktokCaption || params.tiktokTitle || 'Check out our latest video!')
+                .replace(/#(fyp|foryou|foryoupage|tiktok|tiktoknepal|viral|goviral)\b/gi, '')
+                .replace(/\s+/g, ' ')
+                .trim();
+            return {
+                success: false,
+                title: cleanedCaption.slice(0, 75) || 'New Reel',
+                caption: cleanedCaption || 'Check out our latest video!',
+                hashtags: '#FacebookReels #Reels #OnlineShopping',
+                provider: aiRes.provider,
+                model: aiRes.model,
+                message: aiRes.error,
+            };
+        }
+
+        // Parse JSON cleanly
+        let reelTitle = '';
+        let caption = '';
+        let hashtags = '';
+        try {
+            let candidate = aiRes.raw.trim();
+            const fence = candidate.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+            if (fence) candidate = fence[1].trim();
+            else {
+                const obj = candidate.match(/\{[\s\S]*\}/);
+                if (obj) candidate = obj[0].trim();
+            }
+            const parsed = JSON.parse(candidate);
+            reelTitle = String(parsed.reel_title || parsed.title || '').trim();
+            caption = String(parsed.caption || '').trim();
+            hashtags = Array.isArray(parsed.hashtags)
+                ? parsed.hashtags.join(' ')
+                : String(parsed.hashtags || '').trim();
+        } catch {
+            const fallback = this.parseSocialPostJson(aiRes.raw);
+            caption = fallback.caption;
+            hashtags = fallback.hashtags;
+            reelTitle = caption.split('\n')[0].slice(0, 75);
+        }
+
+        if (!caption) {
+            caption = (params.tiktokCaption || params.tiktokTitle || 'Check out our latest Reel!').trim();
+        }
+        if (!reelTitle) {
+            reelTitle = caption.split('\n')[0].slice(0, 75);
+        }
+
+        return {
+            success: true,
+            title: reelTitle,
+            caption,
+            hashtags,
+            provider: aiRes.provider,
+            model: aiRes.model,
+        };
+    }
+
+    /**
+     * AI Smart Scheduling:
+     * Analyzes historical Facebook post/reel times, views, reach, and engagement + already-occupied schedule slots,
+     * and chooses the optimal future scheduled_at timestamp (with human-readable reason).
+     */
+    async chooseOptimalScheduleTime(params: {
+        metrics: Array<{
+            createdTime: string;
+            views: number;
+            reach: number;
+            likes: number;
+            comments: number;
+            shares: number;
+            engagement: number;
+            isReel: boolean;
+        }>;
+        occupiedScheduledIso: string[];
+        targetFacebookPages: string[];
+        reelTitle?: string;
+        timezoneOffsetMinutes?: number; // Default +345 (Asia/Kathmandu UTC+5:45)
+        storeId?: string;
+    }): Promise<{ scheduledAt: string; reason: string; usedAi: boolean }> {
+        const tzOffsetMin = params.timezoneOffsetMinutes ?? 345; // Nepal Time UTC+5:45
+        const tzLabel = tzOffsetMin === 345 ? 'NPT (UTC+5:45)' : `UTC${tzOffsetMin >= 0 ? '+' : ''}${(tzOffsetMin / 60).toFixed(2)}`;
+        const nowMs = Date.now();
+        const minScheduleMs = nowMs + 35 * 60 * 1000; // At least 35 min from now
+        const maxScheduleMs = nowMs + 72 * 60 * 60 * 1000; // Within 72 hours
+
+        const toLocalParts = (ms: number) => {
+            const d = new Date(ms + tzOffsetMin * 60 * 1000);
+            const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+            return {
+                year: d.getUTCFullYear(),
+                month: d.getUTCMonth(),
+                date: d.getUTCDate(),
+                dayName: days[d.getUTCDay()],
+                hour: d.getUTCHours(),
+                minute: d.getUTCMinutes(),
+            };
+        };
+
+        const formatLocalTime = (ms: number) => {
+            const p = toLocalParts(ms);
+            const ampm = p.hour >= 12 ? 'PM' : 'AM';
+            const h12 = p.hour % 12 || 12;
+            const mm = String(p.minute).padStart(2, '0');
+            return `${p.dayName} ${h12}:${mm} ${ampm} ${tzLabel}`;
+        };
+
+        // 1. Aggregate performance by local hour
+        const hourStats = new Map<
+            number,
+            { hour: number; count: number; totalViews: number; totalReach: number; totalEngagement: number; scoreSum: number }
+        >();
+
+        for (const m of params.metrics) {
+            const ms = new Date(m.createdTime).getTime();
+            if (isNaN(ms)) continue;
+            const { hour } = toLocalParts(ms);
+            const entry = hourStats.get(hour) || {
+                hour,
+                count: 0,
+                totalViews: 0,
+                totalReach: 0,
+                totalEngagement: 0,
+                scoreSum: 0,
+            };
+            const reelBoost = m.isReel ? 1.35 : 1.0;
+            const score = (m.views * 1 + m.reach * 1.5 + m.engagement * 25 + 10) * reelBoost;
+            entry.count += 1;
+            entry.totalViews += m.views;
+            entry.totalReach += m.reach;
+            entry.totalEngagement += m.engagement;
+            entry.scoreSum += score;
+            hourStats.set(hour, entry);
+        }
+
+        const rankedHours = Array.from(hourStats.values())
+            .map((h) => ({
+                hour: h.hour,
+                posts: h.count,
+                avgViews: Math.round(h.totalViews / h.count),
+                avgReach: Math.round(h.totalReach / h.count),
+                avgEngagement: Math.round((h.totalEngagement / h.count) * 10) / 10,
+                avgScore: Math.round(h.scoreSum / h.count),
+            }))
+            .sort((a, b) => b.avgScore - a.avgScore);
+
+        const occupiedMs = params.occupiedScheduledIso
+            .map((iso) => new Date(iso).getTime())
+            .filter((ms) => !isNaN(ms) && ms > nowMs - 60 * 60 * 1000);
+
+        const hasCollision = (candidateMs: number, minGapMinutes = 90) =>
+            occupiedMs.some((o) => Math.abs(o - candidateMs) < minGapMinutes * 60 * 1000);
+
+        // Build deterministic best slot first (serves both as hint & rock-solid fallback)
+        const preferredHours =
+            rankedHours.length > 0
+                ? [...rankedHours.slice(0, 5).map((h) => h.hour), 19, 20, 12, 18, 21, 10]
+                : [19, 20, 12, 18, 21, 13, 10]; // Peak Facebook Reels engagement windows in Nepal
+        const uniqueHours = Array.from(new Set(preferredHours));
+
+        let fallbackMs = nowMs + 2 * 60 * 60 * 1000;
+        let fallbackHourStat: (typeof rankedHours)[number] | null = rankedHours[0] || null;
+        let foundSlot = false;
+
+        for (let dayOffset = 0; dayOffset <= 2 && !foundSlot; dayOffset++) {
+            for (const targetHour of uniqueHours) {
+                const nowLocal = toLocalParts(nowMs);
+                const candidateLocalUtc = Date.UTC(
+                    nowLocal.year,
+                    nowLocal.month,
+                    nowLocal.date + dayOffset,
+                    targetHour,
+                    15,
+                    0
+                );
+                const candidateMs = candidateLocalUtc - tzOffsetMin * 60 * 1000;
+                if (candidateMs >= minScheduleMs && candidateMs <= maxScheduleMs && !hasCollision(candidateMs)) {
+                    fallbackMs = candidateMs;
+                    fallbackHourStat = rankedHours.find((h) => h.hour === targetHour) || null;
+                    foundSlot = true;
+                    break;
+                }
+            }
+        }
+
+        const fallbackReason = fallbackHourStat
+            ? `Scheduled for ${formatLocalTime(fallbackMs)} based on ${params.metrics.length} past Facebook posts (this hour averaged ${fallbackHourStat.avgViews} views, ${fallbackHourStat.avgReach} reach, ${fallbackHourStat.avgEngagement} engagement).`
+            : `Scheduled for ${formatLocalTime(fallbackMs)} during peak Facebook Reels engagement hours (${params.metrics.length} past posts analyzed).`;
+
+        // 2. Ask configured AI Provider to refine optimal slot & explain clearly
+        try {
+            const systemPrompt = `You are a Facebook Reels growth & scheduling strategist.
+Given historical post performance data (views, reach, engagement by local hour) and already-scheduled upcoming posts, choose the SINGLE BEST upcoming timestamp to publish the next Facebook Reel to maximize views, reach, and engagement.
+
+RULES:
+- Current UTC time: ${new Date(nowMs).toISOString()} (${formatLocalTime(nowMs)}).
+- Choose a time strictly between ${new Date(minScheduleMs).toISOString()} and ${new Date(maxScheduleMs).toISOString()}.
+- Avoid scheduling within 90 minutes of any already-scheduled post.
+- Return ONLY clean JSON (no markdown):
+{
+  "scheduled_at_iso": "YYYY-MM-DDTHH:mm:ss.000Z",
+  "reason": "1 concise sentence explaining why this time was picked (mention local time ${tzLabel} and views/reach/engagement insight)"
+}`;
+
+            const userPrompt = JSON.stringify(
+                {
+                    targetFacebookPages: params.targetFacebookPages,
+                    reelTitle: params.reelTitle || 'New Facebook Reel',
+                    timezone: tzLabel,
+                    totalHistoricalPostsAnalyzed: params.metrics.length,
+                    topPerformingLocalHours: rankedHours.slice(0, 8),
+                    alreadyScheduledSlotsUtc: params.occupiedScheduledIso.slice(0, 15),
+                    suggestedBaselineUtc: new Date(fallbackMs).toISOString(),
+                },
+                null,
+                2
+            );
+
+            const aiRes = await this.callConfiguredAiForJson({
+                systemPrompt,
+                userPrompt,
+                storeId: params.storeId,
+                maxTokens: 350,
+            });
+
+            if (aiRes.raw) {
+                let candidate = aiRes.raw.trim();
+                const fence = candidate.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+                if (fence) candidate = fence[1].trim();
+                else {
+                    const obj = candidate.match(/\{[\s\S]*\}/);
+                    if (obj) candidate = obj[0].trim();
+                }
+                const parsed = JSON.parse(candidate);
+                const aiMs = new Date(parsed.scheduled_at_iso).getTime();
+                if (!isNaN(aiMs) && aiMs >= minScheduleMs && aiMs <= maxScheduleMs && !hasCollision(aiMs, 60)) {
+                    return {
+                        scheduledAt: new Date(aiMs).toISOString(),
+                        reason: String(parsed.reason || fallbackReason).trim(),
+                        usedAi: true,
+                    };
+                }
+            }
+        } catch (err: any) {
+            this.logger.debug(`[AI/SmartSchedule] Using deterministic fallback: ${err.message}`);
+        }
+
+        return {
+            scheduledAt: new Date(fallbackMs).toISOString(),
+            reason: fallbackReason,
+            usedAi: false,
+        };
+    }
 }
