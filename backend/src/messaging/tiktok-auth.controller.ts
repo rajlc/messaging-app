@@ -115,8 +115,9 @@ export class TikTokAuthController {
         const safeOrigin = origin && /^https?:\/\/[^/\s]+/i.test(origin) ? origin : null;
         const oauthState = this.encodeState({ storeId, returnOrigin: safeOrigin });
 
-        // Scopes: user profile info, video publish, video upload, video list
-        const scope = 'user.info.basic,video.publish,video.upload,video.list';
+        // Default scopes: profile + video list (required for login & TikTok -> Facebook Reels sync).
+        // Set TIKTOK_SCOPES in env to add video.upload,video.publish once Content Posting API is enabled in TikTok Portal.
+        const scope = (process.env.TIKTOK_SCOPES || 'user.info.basic,video.list').trim();
 
         const authUrl = `https://www.tiktok.com/v2/auth/authorize/?client_key=${clientKey}&scope=${encodeURIComponent(scope)}&response_type=code&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(oauthState)}`;
 
