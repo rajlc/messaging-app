@@ -13,11 +13,11 @@ export class TikTokAuthController {
     constructor(private readonly jwtService: JwtService) {}
 
     private getClientKey(): string {
-        return process.env.TIKTOK_CLIENT_KEY || 'sbaw0vxyrl88absiib';
+        return (process.env.TIKTOK_CLIENT_KEY || 'sbaw0vxyrl88absiib').trim();
     }
 
     private getClientSecret(): string {
-        return process.env.TIKTOK_CLIENT_SECRET || 'FsLSzB4m3It73dZZOyJ5LZ3IeAbtiX06';
+        return (process.env.TIKTOK_CLIENT_SECRET || 'FsLSzB4m3It73dZZOyJ5LZ3IeAbtiX06').trim();
     }
 
     private getStateSecret(): string {
@@ -90,8 +90,8 @@ export class TikTokAuthController {
     }
 
     private getRedirectUri(req: Request): string {
-        if (process.env.TIKTOK_REDIRECT_URI) {
-            return process.env.TIKTOK_REDIRECT_URI;
+        if (process.env.TIKTOK_REDIRECT_URI && process.env.TIKTOK_REDIRECT_URI.trim()) {
+            return process.env.TIKTOK_REDIRECT_URI.trim();
         }
         const host = req.headers.host || 'messages.bagmati.shop';
         const isLocal = host.includes('localhost') || host.includes('127.0.0.1');

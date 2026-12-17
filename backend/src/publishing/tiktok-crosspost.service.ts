@@ -587,11 +587,11 @@ export class TikTokCrosspostService implements OnModuleInit, OnModuleDestroy {
     /* ─────────────────── TikTok API & Token Refresh ─────────────────── */
 
     private getTikTokClientKey(): string {
-        return process.env.TIKTOK_CLIENT_KEY || 'sbaw0vxyrl88absiib';
+        return (process.env.TIKTOK_CLIENT_KEY || 'sbaw0vxyrl88absiib').trim();
     }
 
     private getTikTokClientSecret(): string {
-        return process.env.TIKTOK_CLIENT_SECRET || 'FsLSzB4m3It73dZZOyJ5LZ3IeAbtiX06';
+        return (process.env.TIKTOK_CLIENT_SECRET || 'FsLSzB4m3It73dZZOyJ5LZ3IeAbtiX06').trim();
     }
 
     private async refreshTikTokAccessToken(ttPage: any): Promise<string> {
