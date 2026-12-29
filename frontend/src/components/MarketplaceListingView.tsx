@@ -7,7 +7,7 @@ import {
     MapPin, Tag, Sparkles, AlertCircle, Search, Filter, Layers, ExternalLink,
     CheckSquare, Square, RefreshCw, AlertTriangle, ShieldCheck, ArrowUpDown,
     Folder, Play, MonitorPlay, CheckCheck, Info,
-    Package, Link2, Unlink
+    Package, Link2, Unlink, Webhook, BookOpen, KeyRound, TrendingUp, TrendingDown
 } from 'lucide-react';
 import * as xlsx from 'xlsx';
 import {
@@ -25,6 +25,11 @@ import {
     batchUpdateProductStatus,
     fetchImageFolderSetting,
     saveImageFolderSetting,
+    fetchWebhookConfig,
+    saveWebhookConfig,
+    fetchWebhookLogs,
+    marketplaceSupabase,
+    isRealMarketplaceProfile,
     searchInventoryProducts,
     fetchListedInventoryIds,
     fetchPendingInventoryProducts,
@@ -34,9 +39,12 @@ import {
     MarketplaceLocation,
     ProductItem,
     ImageFolderSetting,
-    InventoryProductRef
+    InventoryProductRef,
+    WebhookConfigSetting,
+    WebhookLogEntry
 } from '@/lib/marketplace-supabase';
-import { fetchFacebookApiProducts } from '@/app/actions/mp-api-actions';
+import { fetchFacebookApiProducts, getApiIntegrationStatus } from '@/app/actions/mp-api-actions';
+import { evaluatePriceMargin } from '@/lib/marketplace-sync-helper';
 
 /* ─── Smart pagination: 1 … 4 5 [6] 7 8 … 63, prev/next, first/last, jump-to-page, page size ─── */
 function getPageItems(current: number, total: number): (number | '…')[] {
@@ -113,15 +121,52 @@ function SmartPagination({ page, totalPages, total, pageSize, onPage, onPageSize
     );
 }
 
+/* ─── Helper: safely read a profile's { title, price, final_description } (skipping _metadata keys) ─── */
+function getProfileEntry(product: ProductItem, profileName?: string): { title: string; price: number; final_description: string } {
+    const pd = product.profile_data || {};
+    const isEntry = (v: any) => v && typeof v === 'object' && !Array.isArray(v) && ('title' in v || 'price' in v);
+
+    if (profileName && isEntry(pd[profileName])) {
+        return {
+            title: String(pd[profileName].title || ''),
+            price: Number(pd[profileName].price) || 0,
+            final_description: String(pd[profileName].final_description || ''),
+        };
+    }
+    if (isEntry(pd.Default)) {
+        return {
+            title: String(pd.Default.title || ''),
+            price: Number(pd.Default.price) || 0,
+            final_description: String(pd.Default.final_description || ''),
+        };
+    }
+    for (const [k, v] of Object.entries(pd)) {
+        if (!k.startsWith('_') && isEntry(v)) {
+            return {
+                title: String((v as any).title || ''),
+                price: Number((v as any).price) || 0,
+                final_description: String((v as any).final_description || ''),
+            };
+        }
+    }
+    return { title: '', price: 0, final_description: '' };
+}
+
 export default function MarketplaceListingView() {
     // Core Data State
-    const [profiles, setProfiles] = useState<MarketplaceProfile[]>([
-        { id: 'default', name: 'Default', last_description: '' }
-    ]);
+    const [profiles, setProfiles] = useState<MarketplaceProfile[]>([]);
     const [categories, setCategories] = useState<MarketplaceCategory[]>([]);
     const [locations, setLocations] = useState<MarketplaceLocation[]>([]);
     const [products, setProducts] = useState<ProductItem[]>([]);
     const [loading, setLoading] = useState(true);
+
+    // Real profiles exclude placeholder "Default" — required before Bulk Listing can run
+    const realProfiles = useMemo(() => profiles.filter(isRealMarketplaceProfile), [profiles]);
+    const hasRealProfile = realProfiles.length > 0;
+    const displayProfiles = useMemo(
+        () => (realProfiles.length > 0 ? realProfiles : profiles),
+        [realProfiles, profiles]
+    );
 
     // Image Folder Settings
     const [imageFolderSetting, setImageFolderSetting] = useState<ImageFolderSetting>({
@@ -136,6 +181,7 @@ export default function MarketplaceListingView() {
     const [searchQuery, setSearchQuery] = useState('');
     const [selectedProfileFilter, setSelectedProfileFilter] = useState('all');
     const [selectedStatusFilter, setSelectedStatusFilter] = useState('all');
+    const [selectedPriceAlertFilter, setSelectedPriceAlertFilter] = useState<'all' | 'loss' | 'low'>('all');
 
     // Selection State
     const [selectedProductIds, setSelectedProductIds] = useState<Set<string>>(new Set());
@@ -152,12 +198,33 @@ export default function MarketplaceListingView() {
     const [showBulkListingModal, setShowBulkListingModal] = useState(false);
 
     // Settings Modal active tab
-    const [settingsTab, setSettingsTab] = useState<'profile' | 'category' | 'location' | 'imageFolder'>('profile');
+    const [settingsTab, setSettingsTab] = useState<'profile' | 'category' | 'location' | 'imageFolder' | 'apiWebhook'>('profile');
 
-    /* ─── Initial Load (Direct from Supabase) ─── */
+    /* ─── Initial Load (Direct from Supabase) + Live Webhook Auto-Refresh ─── */
     useEffect(() => {
         loadAllData();
         checkCompanion();
+
+        // Live refresh when ERP webhook inserts/updates marketplace_products
+        let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+        const channel = marketplaceSupabase
+            .channel('marketplace_products_webhook_live')
+            .on(
+                'postgres_changes',
+                { event: '*', schema: 'public', table: 'marketplace_products' },
+                () => {
+                    if (refreshTimer) clearTimeout(refreshTimer);
+                    refreshTimer = setTimeout(() => {
+                        loadAllData({ silent: true });
+                    }, 600);
+                }
+            )
+            .subscribe();
+
+        return () => {
+            if (refreshTimer) clearTimeout(refreshTimer);
+            marketplaceSupabase.removeChannel(channel);
+        };
     }, []);
 
     const checkCompanion = async () => {
@@ -173,8 +240,8 @@ export default function MarketplaceListingView() {
         }
     };
 
-    const loadAllData = async () => {
-        setLoading(true);
+    const loadAllData = async (opts?: { silent?: boolean }) => {
+        if (!opts?.silent) setLoading(true);
         try {
             const [settings, prods, folderSet] = await Promise.all([
                 fetchMarketplaceSettings(),
@@ -182,7 +249,7 @@ export default function MarketplaceListingView() {
                 fetchImageFolderSetting()
             ]);
 
-            if (settings.profiles?.length) setProfiles(settings.profiles);
+            setProfiles(settings.profiles || []);
             if (settings.categories?.length) setCategories(settings.categories);
             if (settings.locations?.length) setLocations(settings.locations);
             if (Array.isArray(prods)) setProducts(prods);
@@ -190,16 +257,16 @@ export default function MarketplaceListingView() {
         } catch (e) {
             console.error('Failed to load marketplace data:', e);
         } finally {
-            setLoading(false);
+            if (!opts?.silent) setLoading(false);
         }
     };
 
-    /* ─── Sync products from Facebook Marketplace API ─── */
+    /* ─── Sync products from ERP Master Products API ─── */
     const [syncing, setSyncing] = useState(false);
     const handleSyncFromApi = async () => {
         setSyncing(true);
         try {
-            const res = await fetchFacebookApiProducts({ force: true });
+            const res = await fetchFacebookApiProducts({ force: true, scope: 'complete' });
             if (!res.success) {
                 alert(`API sync failed: ${res.error}`);
                 return;
@@ -210,7 +277,11 @@ export default function MarketplaceListingView() {
             }
             const r = await syncApiProductsToListing(res.products, profiles, products);
             await loadAllData();
-            alert(`API sync complete: ${r.added} added, ${r.updated} updated${r.failed ? `, ${r.failed} failed` : ''}.`);
+            const permNote =
+                res.permissions && !res.permissions.include_purchase_price
+                    ? '\n\nNote: Purchase Price was not returned by your ERP API Key. Enable "Include Purchase Price & Cost History" on this key in ERP -> Daraz Analysis -> Master Products -> API & Webhooks, then Sync again.'
+                    : '';
+            alert(`API sync complete: ${r.added} added, ${r.updated} updated${r.failed ? `, ${r.failed} failed` : ''}.${permNote}`);
         } catch (e: any) {
             alert(`API sync error: ${e?.message || e}`);
         } finally {
@@ -218,12 +289,61 @@ export default function MarketplaceListingView() {
         }
     };
 
+    /* ─── Price Alert Summary Counts ─── */
+    const getProductAlertLevel = (p: ProductItem): 'loss' | 'low' | 'ok' => {
+        if (!p.purchase_price || p.purchase_price <= 0) return 'ok';
+        const targetProfiles =
+            selectedProfileFilter !== 'all'
+                ? displayProfiles.filter((pr) => pr.name === selectedProfileFilter)
+                : displayProfiles;
+        if (targetProfiles.length === 0) {
+            const entry = getProfileEntry(p);
+            return evaluatePriceMargin(entry.price, p.purchase_price).level;
+        }
+        let worst: 'loss' | 'low' | 'ok' = 'ok';
+        for (const prof of targetProfiles) {
+            const entry = getProfileEntry(p, prof.name);
+            const m = evaluatePriceMargin(entry.price, p.purchase_price);
+            if (m.level === 'loss') return 'loss';
+            if (m.level === 'low') worst = 'low';
+        }
+        return worst;
+    };
+
+    const { lossCount, lowMarginCount } = useMemo(() => {
+        let loss = 0;
+        let low = 0;
+        for (const p of products) {
+            const lvl = getProductAlertLevel(p);
+            if (lvl === 'loss') loss++;
+            else if (lvl === 'low') low++;
+        }
+        return { lossCount: loss, lowMarginCount: low };
+    }, [products, displayProfiles, selectedProfileFilter]);
+
+    const handleOpenBulkListing = () => {
+        if (!hasRealProfile) {
+            alert('Please add a real Marketplace Profile name first (cannot be "Default") in Settings -> Marketplace Profile before using Bulk Listing.');
+            setSettingsTab('profile');
+            setShowSettingsModal(true);
+            return;
+        }
+        if (selectedProductIds.size === 0) {
+            alert('Please select at least one product using the checkboxes below to launch bulk listing.');
+            return;
+        }
+        setShowBulkListingModal(true);
+    };
+
     /* ─── Selection Helpers ─── */
     const filteredProducts = products.filter(p => {
-        const matchesSearch = !searchQuery || 
-            Object.values(p.profile_data || {}).some(pd => pd.title?.toLowerCase().includes(searchQuery.toLowerCase())) ||
-            p.category?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            p.location?.toLowerCase().includes(searchQuery.toLowerCase());
+        const q = searchQuery.trim().toLowerCase();
+        const matchesSearch = !q ||
+            Object.values(p.profile_data || {}).some((pd: any) => pd?.title?.toLowerCase?.().includes(q)) ||
+            p.category?.toLowerCase().includes(q) ||
+            p.location?.toLowerCase().includes(q) ||
+            (p.highlights || '').toLowerCase().includes(q) ||
+            (p.inventory_id || '').toLowerCase().includes(q);
 
         let matchesStatus = true;
         if (selectedStatusFilter !== 'all') {
@@ -234,7 +354,12 @@ export default function MarketplaceListingView() {
             }
         }
 
-        return matchesSearch && matchesStatus;
+        let matchesPriceAlert = true;
+        if (selectedPriceAlertFilter !== 'all') {
+            matchesPriceAlert = getProductAlertLevel(p) === selectedPriceAlertFilter;
+        }
+
+        return matchesSearch && matchesStatus && matchesPriceAlert;
     });
 
     /* ─── Pagination ─── */
@@ -245,7 +370,7 @@ export default function MarketplaceListingView() {
     const pagedProducts = filteredProducts.slice((currentPage - 1) * pageSize, currentPage * pageSize);
 
     // Back to page 1 whenever the filters / search / page size change
-    useEffect(() => { setPage(1); }, [searchQuery, selectedProfileFilter, selectedStatusFilter, pageSize]);
+    useEffect(() => { setPage(1); }, [searchQuery, selectedProfileFilter, selectedStatusFilter, selectedPriceAlertFilter, pageSize]);
 
     const toggleSelectAll = () => {
         // Select / deselect every product on the CURRENT page (selection is kept across pages)
@@ -290,7 +415,7 @@ export default function MarketplaceListingView() {
         }
 
         const wb = xlsx.utils.book_new();
-        const headers: string[] = ['Inventory ID', 'Product Name'];
+        const headers: string[] = ['Inventory ID', 'Product Name', 'Purchase Price', 'Highlights'];
         for (const prof of profiles) {
             headers.push(`Product Name (${prof.name})`);
             headers.push(`Price (${prof.name})`);
@@ -302,6 +427,8 @@ export default function MarketplaceListingView() {
             const row: Record<string, any> = {
                 'Inventory ID': p.inventory_id || '',
                 'Product Name': p.profile_data?.[firstProfName]?.title || 'Untitled',
+                'Purchase Price': p.purchase_price ?? '',
+                'Highlights': p.highlights || '',
             };
             for (const prof of profiles) {
                 row[`Product Name (${prof.name})`] = p.profile_data?.[prof.name]?.title || '';
@@ -333,11 +460,21 @@ export default function MarketplaceListingView() {
                             <Store size={26} />
                         </div>
                         <div>
-                            <h1 className="text-xl font-extrabold text-slate-800 dark:text-slate-100 tracking-tight flex items-center gap-2">
+                            <h1 className="text-xl font-extrabold text-slate-800 dark:text-slate-100 tracking-tight flex items-center gap-2 flex-wrap">
                                 Marketplace Listing Products
                                 <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200/60 dark:border-indigo-800/60">
                                     {products.length} Products
                                 </span>
+                                <button
+                                    onClick={() => {
+                                        setSettingsTab('apiWebhook');
+                                        setShowSettingsModal(true);
+                                    }}
+                                    className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-violet-50 text-violet-700 hover:bg-violet-100 dark:bg-violet-950/50 dark:text-violet-300 border border-violet-200/70 dark:border-violet-800/70 cursor-pointer transition-all"
+                                    title="View Master Products API v2 Docs, Webhook URL & Live Webhook Logs"
+                                >
+                                    <Webhook size={11} /> API & Webhook
+                                </button>
                             </h1>
                             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                                 Manage, customize, export, and automate product listings for Facebook Marketplace
@@ -384,27 +521,31 @@ export default function MarketplaceListingView() {
                             </div>
                         </button>
 
-                        {/* Column 2: Bulk Listing Button */}
+                        {/* Column 2: Bulk Listing Button (requires at least one real profile, not "Default") */}
                         <button
-                            onClick={() => {
-                                if (selectedProductIds.size === 0) {
-                                    alert('Please select at least one product using the checkboxes below to launch bulk listing.');
-                                    return;
-                                }
-                                setShowBulkListingModal(true);
-                            }}
+                            onClick={handleOpenBulkListing}
                             className={`inline-flex items-center justify-center gap-2 h-[68px] px-4 rounded-xl text-xs font-bold transition-all border-none cursor-pointer active:scale-95 shadow-sm ${
-                                selectedProductIds.size > 0
+                                !hasRealProfile
+                                    ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 hover:bg-amber-100 border border-amber-200 dark:border-amber-800'
+                                    : selectedProductIds.size > 0
                                     ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-500/25 ring-2 ring-emerald-500/30'
                                     : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 hover:bg-emerald-100 border border-emerald-200/80 dark:border-emerald-900/60'
                             }`}
-                            title="Directly launch selected products to Facebook Marketplace"
+                            title={
+                                !hasRealProfile
+                                    ? 'Add a real Marketplace Profile name (not "Default") in Settings to enable Bulk Listing'
+                                    : 'Directly launch selected products to Facebook Marketplace'
+                            }
                         >
-                            <Play size={15} className="fill-current shrink-0" />
+                            {!hasRealProfile ? <AlertTriangle size={15} className="shrink-0" /> : <Play size={15} className="fill-current shrink-0" />}
                             <div className="flex flex-col text-left">
                                 <span className="font-extrabold text-[12px] leading-tight">Bulk Listing</span>
                                 <span className="text-[10px] font-medium opacity-80">
-                                    {selectedProductIds.size > 0 ? `${selectedProductIds.size} Selected` : 'Select items'}
+                                    {!hasRealProfile
+                                        ? 'Set real profile'
+                                        : selectedProductIds.size > 0
+                                        ? `${selectedProductIds.size} Selected`
+                                        : 'Select items'}
                                 </span>
                             </div>
                         </button>
@@ -450,6 +591,27 @@ export default function MarketplaceListingView() {
                     </div>
                 </div>
 
+                {/* ─── 1b. REAL PROFILE REQUIRED BANNER ─── */}
+                {!loading && !hasRealProfile && (
+                    <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start sm:items-center gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+                            <AlertTriangle size={16} className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                            <span>
+                                <strong>Real Marketplace Profile Required for Bulk Listing:</strong> Profile name cannot be <code>Default</code>. Please add or rename your real Facebook Marketplace profile name in Settings.
+                            </span>
+                        </div>
+                        <button
+                            onClick={() => {
+                                setSettingsTab('profile');
+                                setShowSettingsModal(true);
+                            }}
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white border-none cursor-pointer shrink-0 transition-all active:scale-95"
+                        >
+                            <SettingsIcon size={13} /> Configure Profile
+                        </button>
+                    </div>
+                )}
+
                 {/* ─── 2. FILTER & SEARCH BAR ─── */}
                 <div className="bg-white dark:bg-slate-800 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs">
                     <div className="flex items-center gap-2.5 flex-1 max-w-md">
@@ -466,6 +628,38 @@ export default function MarketplaceListingView() {
                     </div>
 
                     <div className="flex items-center gap-2.5 flex-wrap">
+                        {/* Price Alert Quick Filters */}
+                        {(lossCount > 0 || lowMarginCount > 0) && (
+                            <div className="flex items-center gap-1.5">
+                                {lossCount > 0 && (
+                                    <button
+                                        onClick={() => setSelectedPriceAlertFilter(prev => prev === 'loss' ? 'all' : 'loss')}
+                                        className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-[11px] font-bold border cursor-pointer transition-all ${
+                                            selectedPriceAlertFilter === 'loss'
+                                                ? 'bg-red-600 text-white border-red-600 shadow-xs'
+                                                : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800'
+                                        }`}
+                                        title="Filter products whose Marketplace Price is below Purchase Price"
+                                    >
+                                        <AlertTriangle size={12} /> Below Cost ({lossCount})
+                                    </button>
+                                )}
+                                {lowMarginCount > 0 && (
+                                    <button
+                                        onClick={() => setSelectedPriceAlertFilter(prev => prev === 'low' ? 'all' : 'low')}
+                                        className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-[11px] font-bold border cursor-pointer transition-all ${
+                                            selectedPriceAlertFilter === 'low'
+                                                ? 'bg-amber-500 text-white border-amber-500 shadow-xs'
+                                                : 'bg-yellow-50 text-amber-800 border-yellow-200 hover:bg-yellow-100 dark:bg-yellow-950/40 dark:text-yellow-300 dark:border-yellow-700'
+                                        }`}
+                                        title="Filter products whose Marketplace Price is less than 10% above Purchase Price"
+                                    >
+                                        &lt;10% Margin ({lowMarginCount})
+                                    </button>
+                                )}
+                            </div>
+                        )}
+
                         {/* Profile filter dropdown */}
                         <div className="flex items-center gap-1 text-xs font-semibold text-slate-500">
                             <span>Profile:</span>
@@ -475,7 +669,7 @@ export default function MarketplaceListingView() {
                                 className="h-8 px-2.5 rounded-lg text-xs font-semibold bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 focus:outline-hidden"
                             >
                                 <option value="all">All Profiles</option>
-                                {profiles.map(p => (
+                                {realProfiles.map(p => (
                                     <option key={p.id} value={p.name}>{p.name}</option>
                                 ))}
                             </select>
@@ -545,8 +739,9 @@ export default function MarketplaceListingView() {
                                             </button>
                                         </th>
                                         <th className="p-3.5 w-16 text-center">Images</th>
-                                        <th className="p-3.5 min-w-[220px]">Product Name (By Profile)</th>
-                                        <th className="p-3.5 min-w-[140px]">Price</th>
+                                        <th className="p-3.5 min-w-[260px]">Product Name (By Profile)</th>
+                                        <th className="p-3.5 min-w-[115px]">Purchase Price</th>
+                                        <th className="p-3.5 min-w-[170px]">Price</th>
                                         <th className="p-3.5 min-w-[150px]">Category & Location</th>
                                         <th className="p-3.5 min-w-[170px]">Status (By Profile)</th>
                                         <th className="p-3.5 w-32 text-right pr-5">Actions</th>
@@ -555,6 +750,16 @@ export default function MarketplaceListingView() {
                                 <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60 text-xs">
                                     {pagedProducts.map(product => {
                                         const isSelected = selectedProductIds.has(product.id);
+                                        const rowPriceAlert = getProductAlertLevel(product);
+                                        const isRecentWebhookNew =
+                                            Boolean(product.webhook_received_at) &&
+                                            Date.now() - Date.parse(product.webhook_received_at || '') < 7 * 24 * 60 * 60 * 1000;
+                                        const isRecentWebhookUpdated =
+                                            !isRecentWebhookNew &&
+                                            Boolean(product.webhook_updated_at) &&
+                                            Date.now() - Date.parse(product.webhook_updated_at || '') < 24 * 60 * 60 * 1000;
+                                        const costDiff = product.last_purchase_price_change?.diff_rs;
+
                                         return (
                                             <tr
                                                 key={product.id}
@@ -595,21 +800,44 @@ export default function MarketplaceListingView() {
                                                     </div>
                                                 </td>
 
-                                                {/* Column 1: Product Name in different profiles */}
-                                                <td className="p-3.5">
+                                                {/* Column 1: Product Name in different profiles + Single-row Highlights */}
+                                                <td className="p-3.5 max-w-[420px]">
                                                     <div className="space-y-1.5">
-                                                        {product.inventory_id && (
-                                                            <div className="mb-1">
-                                                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 border border-indigo-200/60 dark:border-indigo-800/60" title={`Linked to Inventory #${product.inventory_id}`}>
-                                                                    <Package size={10} /> #{product.inventory_id}
-                                                                </span>
+                                                        {(product.inventory_id || isRecentWebhookNew || isRecentWebhookUpdated) && (
+                                                            <div className="mb-1 flex items-center gap-1.5 flex-wrap">
+                                                                {product.inventory_id && (
+                                                                    <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 border border-indigo-200/60 dark:border-indigo-800/60" title={`Linked to Inventory #${product.inventory_id}`}>
+                                                                        <Package size={10} /> #{product.inventory_id}
+                                                                    </span>
+                                                                )}
+                                                                {isRecentWebhookNew && (
+                                                                    <span
+                                                                        className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                                                                        title={`New product received via ERP webhook at ${new Date(product.webhook_received_at!).toLocaleString()}`}
+                                                                    >
+                                                                        <Webhook size={9} /> NEW
+                                                                    </span>
+                                                                )}
+                                                                {isRecentWebhookUpdated && (
+                                                                    <span
+                                                                        className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300 border border-blue-200/70 dark:border-blue-800/70"
+                                                                        title={`Updated via ERP webhook at ${new Date(product.webhook_updated_at!).toLocaleString()}`}
+                                                                    >
+                                                                        Synced
+                                                                    </span>
+                                                                )}
                                                             </div>
                                                         )}
-                                                        {profiles.map(prof => {
-                                                            const pData = product.profile_data?.[prof.name] || {};
+                                                        {displayProfiles.length > 0 ? displayProfiles.map(prof => {
+                                                            const pData = getProfileEntry(product, prof.name);
+                                                            const isPlaceholder = !isRealMarketplaceProfile(prof);
                                                             return (
                                                                 <div key={prof.id} className="flex items-start gap-1.5 leading-snug">
-                                                                    <span className="inline-block px-1.5 py-0.2 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 shrink-0">
+                                                                    <span className={`inline-block px-1.5 py-0.2 rounded text-[10px] font-bold shrink-0 ${
+                                                                        isPlaceholder
+                                                                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                                                            : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                                                                    }`}>
                                                                         {prof.name}:
                                                                     </span>
                                                                     <span className="font-semibold text-slate-800 dark:text-slate-100 line-clamp-1" title={pData.title || 'Untitled'}>
@@ -617,22 +845,129 @@ export default function MarketplaceListingView() {
                                                                     </span>
                                                                 </div>
                                                             );
-                                                        })}
+                                                        }) : (() => {
+                                                            const fallback = getProfileEntry(product);
+                                                            return (
+                                                                <div className="flex items-start gap-1.5 leading-snug">
+                                                                    <span className="font-semibold text-slate-800 dark:text-slate-100 line-clamp-1" title={fallback.title || 'Untitled'}>
+                                                                        {fallback.title || <span className="text-slate-400 italic">Untitled</span>}
+                                                                    </span>
+                                                                </div>
+                                                            );
+                                                        })()}
+                                                        {/* Single-row truncated Product Highlights ("....") */}
+                                                        {product.highlights && product.highlights.trim().length > 0 && (
+                                                            <div
+                                                                className="flex items-center gap-1.5 pt-0.5 text-[11px] text-slate-500 dark:text-slate-400 max-w-[360px] xl:max-w-[440px]"
+                                                                title={product.highlights}
+                                                            >
+                                                                <Sparkles size={10} className="text-amber-500 shrink-0" />
+                                                                <span className="truncate block min-w-0 flex-1">
+                                                                    {product.highlights}
+                                                                </span>
+                                                            </div>
+                                                        )}
                                                     </div>
                                                 </td>
 
-                                                {/* Column 2: Price in different profiles */}
-                                                <td className="p-3.5">
+                                                {/* Column 2: Purchase Price */}
+                                                <td className="p-3.5 whitespace-nowrap">
+                                                    {product.purchase_price && product.purchase_price > 0 ? (
+                                                        <div className="flex flex-col gap-0.5">
+                                                            <span className="font-bold text-slate-700 dark:text-slate-200">
+                                                                Rs. {Number(product.purchase_price).toLocaleString()}
+                                                            </span>
+                                                            {costDiff != null && costDiff !== 0 && (
+                                                                <span
+                                                                    className={`inline-flex items-center gap-0.5 text-[10px] font-semibold w-fit px-1.5 py-0.2 rounded ${
+                                                                        costDiff > 0
+                                                                            ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                                                                            : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                                                    }`}
+                                                                    title={`Previous cost: Rs. ${product.last_purchase_price_change?.old_price ?? '—'} -> Rs. ${product.last_purchase_price_change?.new_price} (${product.last_purchase_price_change?.changed_at ? new Date(product.last_purchase_price_change.changed_at).toLocaleDateString() : ''})`}
+                                                                >
+                                                                    {costDiff > 0 ? <TrendingUp size={9} /> : <TrendingDown size={9} />}
+                                                                    {costDiff > 0 ? `+Rs.${costDiff}` : `-Rs.${Math.abs(costDiff)}`}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    ) : (
+                                                        <span className="text-slate-400 text-[11px]">—</span>
+                                                    )}
+                                                </td>
+
+                                                {/* Column 3: Marketplace Price (Red warning if < Purchase, Light Yellow if < 10% above Purchase) */}
+                                                <td
+                                                    className={`p-3.5 transition-colors ${
+                                                        rowPriceAlert === 'loss'
+                                                            ? 'bg-red-50/55 dark:bg-red-950/25'
+                                                            : rowPriceAlert === 'low'
+                                                            ? 'bg-yellow-50/75 dark:bg-yellow-950/20'
+                                                            : ''
+                                                    }`}
+                                                >
                                                     <div className="space-y-1.5">
-                                                        {profiles.map(prof => {
-                                                            const pData = product.profile_data?.[prof.name] || {};
+                                                        {(displayProfiles.length > 0 ? displayProfiles : [{ id: '_fallback', name: '' }]).map(prof => {
+                                                            const pData = getProfileEntry(product, prof.name || undefined);
+                                                            const salesPrice = Number(pData.price || 0);
+                                                            const margin = evaluatePriceMargin(salesPrice, product.purchase_price);
+
+                                                            if (margin.level === 'loss') {
+                                                                return (
+                                                                    <div
+                                                                        key={prof.id}
+                                                                        className="flex flex-col gap-0.5 px-2 py-1 rounded-lg bg-red-100/80 dark:bg-red-950/60 border border-red-300/80 dark:border-red-800 w-fit"
+                                                                        title={`WARNING: Sales price Rs. ${salesPrice} is below purchase price Rs. ${product.purchase_price} (Loss Rs. ${Math.abs(margin.diffRs || 0)})`}
+                                                                    >
+                                                                        <div className="flex items-center gap-1.5 leading-snug">
+                                                                            <AlertTriangle size={12} className="text-red-600 dark:text-red-400 shrink-0" />
+                                                                            {prof.name && (
+                                                                                <span className="text-[10px] text-red-700/80 dark:text-red-300 font-semibold shrink-0">
+                                                                                    {prof.name}:
+                                                                                </span>
+                                                                            )}
+                                                                            <span className="font-extrabold text-red-700 dark:text-red-300">
+                                                                                Rs. {salesPrice}
+                                                                            </span>
+                                                                        </div>
+                                                                        <span className="text-[10px] font-bold text-red-600 dark:text-red-400 leading-tight">
+                                                                            Below Cost (-Rs. {Math.abs(margin.diffRs || 0)})
+                                                                        </span>
+                                                                    </div>
+                                                                );
+                                                            }
+
+                                                            if (margin.level === 'low') {
+                                                                return (
+                                                                    <div
+                                                                        key={prof.id}
+                                                                        className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-yellow-100/80 dark:bg-yellow-900/35 border border-yellow-300/80 dark:border-yellow-700/70 w-fit leading-snug"
+                                                                        title={`Low margin: +${margin.marginPct}% (+Rs. ${margin.diffRs}) above purchase price Rs. ${product.purchase_price} (< 10%)`}
+                                                                    >
+                                                                        {prof.name && (
+                                                                            <span className="text-[10px] text-amber-800/80 dark:text-yellow-300/80 font-semibold shrink-0">
+                                                                                {prof.name}:
+                                                                            </span>
+                                                                        )}
+                                                                        <span className="font-extrabold text-amber-900 dark:text-yellow-200">
+                                                                            Rs. {salesPrice}
+                                                                        </span>
+                                                                        <span className="text-[10px] font-bold px-1 py-0.2 rounded bg-yellow-200/80 dark:bg-yellow-800/60 text-amber-900 dark:text-yellow-200">
+                                                                            +{margin.marginPct}%
+                                                                        </span>
+                                                                    </div>
+                                                                );
+                                                            }
+
                                                             return (
                                                                 <div key={prof.id} className="flex items-center gap-1.5 leading-snug">
-                                                                    <span className="text-[10px] text-slate-400 font-medium shrink-0">
-                                                                        {prof.name}:
-                                                                    </span>
+                                                                    {prof.name && (
+                                                                        <span className="text-[10px] text-slate-400 font-medium shrink-0">
+                                                                            {prof.name}:
+                                                                        </span>
+                                                                    )}
                                                                     <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                                                                        Rs. {pData.price || 0}
+                                                                        Rs. {salesPrice}
                                                                     </span>
                                                                 </div>
                                                             );
@@ -655,7 +990,7 @@ export default function MarketplaceListingView() {
                                                 {/* Column 4: Status (Complete tick vs Pending red dot per profile) */}
                                                 <td className="p-3.5">
                                                     <div className="space-y-1.5">
-                                                        {profiles.map(prof => {
+                                                        {displayProfiles.length > 0 ? displayProfiles.map(prof => {
                                                             const isComplete = product.status_map?.[prof.name] === 'completed';
                                                             return (
                                                                 <div key={prof.id} className="flex items-center gap-2">
@@ -673,7 +1008,11 @@ export default function MarketplaceListingView() {
                                                                     )}
                                                                 </div>
                                                             );
-                                                        })}
+                                                        }) : (
+                                                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 bg-amber-50 dark:bg-amber-950/40 dark:text-amber-300 px-2 py-0.5 rounded-full">
+                                                                No profile set
+                                                            </span>
+                                                        )}
                                                     </div>
                                                 </td>
 
@@ -740,10 +1079,15 @@ export default function MarketplaceListingView() {
 
                     {/* Direct Launch Bulk Listing Button */}
                     <button
-                        onClick={() => setShowBulkListingModal(true)}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white transition-all shadow-md shadow-emerald-600/30 border-none cursor-pointer"
+                        onClick={handleOpenBulkListing}
+                        className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold active:scale-95 text-white transition-all shadow-md border-none cursor-pointer ${
+                            hasRealProfile
+                                ? 'bg-emerald-600 hover:bg-emerald-500 shadow-emerald-600/30'
+                                : 'bg-amber-600 hover:bg-amber-500 shadow-amber-600/30'
+                        }`}
                     >
-                        <Play size={13} className="fill-white" /> Launch Bulk Listing
+                        {hasRealProfile ? <Play size={13} className="fill-white" /> : <AlertTriangle size={13} />}
+                        {hasRealProfile ? 'Launch Bulk Listing' : 'Add Real Profile First'}
                     </button>
 
                     {/* Button Name: "Marketplace Add" (Status Mark) */}
@@ -773,6 +1117,7 @@ export default function MarketplaceListingView() {
                     activeTab={settingsTab}
                     setActiveTab={setSettingsTab}
                     onProfilesChanged={(updated) => setProfiles(updated)}
+                    onProfileMigrated={() => loadAllData({ silent: true })}
                     onCategoriesChanged={(updated) => setCategories(updated)}
                     onLocationsChanged={(updated) => setLocations(updated)}
                     onImageFolderChanged={(updated) => setImageFolderSetting(updated)}
@@ -897,9 +1242,14 @@ export default function MarketplaceListingView() {
             {showBulkListingModal && (
                 <LaunchBulkListingModal
                     selectedProducts={products.filter(p => selectedProductIds.has(p.id))}
-                    profiles={profiles}
+                    profiles={realProfiles}
                     imageFolderSetting={imageFolderSetting}
                     companionOnline={companionOnline}
+                    onOpenProfileSettings={() => {
+                        setShowBulkListingModal(false);
+                        setSettingsTab('profile');
+                        setShowSettingsModal(true);
+                    }}
                     onLaunched={async (targetProfile) => {
                         // Mark selected products as completed
                         await batchUpdateProductStatus(
@@ -965,6 +1315,7 @@ function SettingsModal({
     activeTab,
     setActiveTab,
     onProfilesChanged,
+    onProfileMigrated,
     onCategoriesChanged,
     onLocationsChanged,
     onImageFolderChanged,
@@ -974,9 +1325,10 @@ function SettingsModal({
     categories: MarketplaceCategory[];
     locations: MarketplaceLocation[];
     imageFolderSetting: ImageFolderSetting;
-    activeTab: 'profile' | 'category' | 'location' | 'imageFolder';
-    setActiveTab: (tab: 'profile' | 'category' | 'location' | 'imageFolder') => void;
+    activeTab: 'profile' | 'category' | 'location' | 'imageFolder' | 'apiWebhook';
+    setActiveTab: (tab: 'profile' | 'category' | 'location' | 'imageFolder' | 'apiWebhook') => void;
     onProfilesChanged: (profiles: MarketplaceProfile[]) => void;
+    onProfileMigrated?: () => void;
     onCategoriesChanged: (cats: MarketplaceCategory[]) => void;
     onLocationsChanged: (locs: MarketplaceLocation[]) => void;
     onImageFolderChanged: (setting: ImageFolderSetting) => void;
@@ -989,6 +1341,61 @@ function SettingsModal({
     // Image folder local state
     const [folderPath, setFolderPath] = useState(imageFolderSetting.folder_path || 'C:\\Users\\Bagmati Traders\\Downloads\\Marketplace_Images');
     const [autoClean, setAutoClean] = useState(imageFolderSetting.auto_clean ?? true);
+
+    // API & Webhook state
+    const [webhookConfig, setWebhookConfig] = useState<WebhookConfigSetting>({
+        webhook_secret: '',
+        auto_accept_new_products: true,
+    });
+    const [webhookLogs, setWebhookLogs] = useState<WebhookLogEntry[]>([]);
+    const [apiStatus, setApiStatus] = useState<{ apiConfigured: boolean; apiUrl: string; envWebhookSecretSet: boolean } | null>(null);
+    const [loadingWebhookTab, setLoadingWebhookTab] = useState(false);
+    const [copiedUrl, setCopiedUrl] = useState(false);
+    const [webhookOrigin, setWebhookOrigin] = useState('');
+
+    useEffect(() => {
+        if (typeof window !== 'undefined') {
+            setWebhookOrigin(window.location.origin);
+        }
+    }, []);
+
+    const loadWebhookData = async () => {
+        setLoadingWebhookTab(true);
+        try {
+            const [cfg, logs, st] = await Promise.all([
+                fetchWebhookConfig(),
+                fetchWebhookLogs(),
+                getApiIntegrationStatus(),
+            ]);
+            setWebhookConfig(cfg);
+            setWebhookLogs(logs);
+            setApiStatus(st);
+        } catch (e) {
+            console.error('Failed to load webhook tab data:', e);
+        } finally {
+            setLoadingWebhookTab(false);
+        }
+    };
+
+    useEffect(() => {
+        if (activeTab === 'apiWebhook') {
+            loadWebhookData();
+        }
+    }, [activeTab]);
+
+    const handleSaveWebhookSettings = async () => {
+        setSaving(true);
+        try {
+            await saveWebhookConfig(webhookConfig);
+            triggerSaveFeedback('Webhook settings saved!');
+        } catch (e: any) {
+            alert(`Failed to save webhook settings: ${e?.message || e}`);
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const webhookFullUrl = `${webhookOrigin || 'https://YOUR-MESSAGES-APP-DOMAIN'}/api/webhooks/master-products`;
 
     const [newProfileName, setNewProfileName] = useState('');
     const [showAddProfileInput, setShowAddProfileInput] = useState(false);
@@ -1004,10 +1411,14 @@ function SettingsModal({
         setTimeout(() => setSaveSuccessMsg(''), 2500);
     };
 
-    // Profiles Actions - Direct to Supabase
+    // Profiles Actions - Direct to Supabase (never allow "Default" as a real profile)
     const handleAddProfile = async () => {
-        if (!newProfileName.trim()) return;
         const name = newProfileName.trim();
+        if (!name) return;
+        if (name.toLowerCase() === 'default') {
+            alert('Profile name cannot be "Default". Please enter your real Facebook Marketplace profile name.');
+            return;
+        }
         if (localProfiles.some(p => p.name.toLowerCase() === name.toLowerCase())) {
             alert('A profile with this name already exists.');
             return;
@@ -1022,7 +1433,7 @@ function SettingsModal({
                 onProfilesChanged(updated);
                 setNewProfileName('');
                 setShowAddProfileInput(false);
-                triggerSaveFeedback(`Profile "${name}" added to database!`);
+                triggerSaveFeedback(`Profile "${name}" added! Bulk Listing is ready.`);
             }
         } catch (e: any) {
             alert(`Error adding profile: ${e.message}`);
@@ -1032,13 +1443,27 @@ function SettingsModal({
     };
 
     const handleUpdateProfile = async (id: string, name: string, last_description: string) => {
+        const cleanName = name.trim();
+        if (!cleanName || cleanName.toLowerCase() === 'default') {
+            alert('Profile name cannot be "Default". Please enter your real Facebook Marketplace profile name.');
+            return;
+        }
+        if (localProfiles.some(p => p.id !== id && p.name.toLowerCase() === cleanName.toLowerCase())) {
+            alert('Another profile with this name already exists.');
+            return;
+        }
         setSaving(true);
         try {
-            await updateMarketplaceProfile(id, name, last_description);
-            const updated = localProfiles.map(p => p.id === id ? { ...p, name, last_description } : p);
+            const res = await updateMarketplaceProfile(id, cleanName, last_description);
+            const updated = localProfiles.map(p => p.id === id ? { ...p, name: cleanName, last_description } : p);
             setLocalProfiles(updated);
             onProfilesChanged(updated);
-            triggerSaveFeedback('Saved changes to database!');
+            if (res?.migrated > 0) {
+                onProfileMigrated?.();
+                triggerSaveFeedback(`Renamed to "${cleanName}" & migrated ${res.migrated} listings!`);
+            } else {
+                triggerSaveFeedback('Saved changes to database!');
+            }
         } catch (e: any) {
             alert(`Error saving profile: ${e.message}`);
         } finally {
@@ -1047,11 +1472,13 @@ function SettingsModal({
     };
 
     const handleDeleteProfile = async (id: string) => {
-        if (localProfiles.length <= 1) {
-            alert('You must keep at least one profile.');
-            return;
+        const target = localProfiles.find(p => p.id === id);
+        const isDefaultPlaceholder = target ? !isRealMarketplaceProfile(target) : false;
+        if (!isDefaultPlaceholder && localProfiles.filter(isRealMarketplaceProfile).length <= 1 && localProfiles.length <= 1) {
+            if (!confirm('Deleting your last profile will disable Bulk Listing until you add a new real profile. Continue?')) return;
+        } else {
+            if (!confirm(`Are you sure you want to delete profile "${target?.name || ''}"?`)) return;
         }
-        if (!confirm('Are you sure you want to delete this profile from database?')) return;
         setSaving(true);
         try {
             await deleteMarketplaceProfile(id);
@@ -1262,6 +1689,23 @@ function SettingsModal({
                                 Active
                             </span>
                         </button>
+
+                        {/* 5th Tab: API & Webhook */}
+                        <button
+                            onClick={() => setActiveTab('apiWebhook')}
+                            className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold text-left transition-all border-none cursor-pointer ${
+                                activeTab === 'apiWebhook'
+                                    ? 'bg-white dark:bg-slate-750 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                        >
+                            <span className="flex items-center gap-2">
+                                <Webhook size={15} /> API & Webhook
+                            </span>
+                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-violet-50 dark:bg-violet-950/40 text-violet-600 dark:text-violet-400">
+                                v2
+                            </span>
+                        </button>
                     </div>
 
                     {/* RIGHT CONTENT AREA */}
@@ -1322,17 +1766,38 @@ function SettingsModal({
                                     </div>
                                 )}
 
+                                {/* Warning when no real profile is configured yet */}
+                                {localProfiles.filter(isRealMarketplaceProfile).length === 0 && (
+                                    <div className="p-3.5 rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                                        <AlertTriangle size={15} className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                                        <div>
+                                            <strong>Real Profile Name Required:</strong> Profile name cannot be <code>Default</code>. Rename <code>Default</code> below (your existing listings will auto-migrate!) or click <strong>Add Profile</strong> to unlock <strong>Bulk Listing</strong>.
+                                        </div>
+                                    </div>
+                                )}
+
                                 {/* Profile Cards List */}
                                 <div className="space-y-4">
-                                    {localProfiles.map((prof) => (
-                                        <ProfileCardEditor
-                                            key={prof.id}
-                                            profile={prof}
-                                            canDelete={localProfiles.length > 1}
-                                            onSave={(name, last_desc) => handleUpdateProfile(prof.id, name, last_desc)}
-                                            onDelete={() => handleDeleteProfile(prof.id)}
-                                        />
-                                    ))}
+                                    {localProfiles.length === 0 ? (
+                                        <div className="p-6 rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 text-center space-y-2">
+                                            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                                                No Marketplace Profiles added yet.
+                                            </p>
+                                            <p className="text-[11px] text-slate-400">
+                                                Click <strong>Add Profile</strong> above and enter your real Facebook Marketplace profile name to enable Bulk Listing.
+                                            </p>
+                                        </div>
+                                    ) : (
+                                        localProfiles.map((prof) => (
+                                            <ProfileCardEditor
+                                                key={prof.id}
+                                                profile={prof}
+                                                canDelete={true}
+                                                onSave={(name, last_desc) => handleUpdateProfile(prof.id, name, last_desc)}
+                                                onDelete={() => handleDeleteProfile(prof.id)}
+                                            />
+                                        ))
+                                    )}
                                 </div>
                             </div>
                         )}
@@ -1525,6 +1990,195 @@ function SettingsModal({
                                 </div>
                             </div>
                         )}
+
+                        {/* TAB 5: API & WEBHOOK (Master Products v2 Sync + Real-Time Webhook Receiver) */}
+                        {activeTab === 'apiWebhook' && (
+                            <div className="space-y-6 max-w-2xl">
+                                <div className="flex items-start justify-between gap-3">
+                                    <div>
+                                        <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                                            <Webhook size={17} className="text-violet-600" /> Master Products API v2 & Real-Time Webhook
+                                        </h3>
+                                        <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                                            Automatically receive new products, price updates, purchase cost changes &amp; highlights in real time from Bagmati Traders ERP.
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={loadWebhookData}
+                                        disabled={loadingWebhookTab}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-200 hover:bg-slate-200 border-none cursor-pointer"
+                                    >
+                                        <RefreshCw size={12} className={loadingWebhookTab ? 'animate-spin' : ''} /> Refresh
+                                    </button>
+                                </div>
+
+                                {/* Live Status Pills */}
+                                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold border ${
+                                        apiStatus?.apiConfigured
+                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                                            : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800'
+                                    }`}>
+                                        <KeyRound size={11} />
+                                        {apiStatus?.apiConfigured ? 'ERP API Key Configured' : 'MP_API_KEY / MP_API_SECRET Missing'}
+                                    </span>
+                                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold border ${
+                                        (webhookConfig.webhook_secret || apiStatus?.envWebhookSecretSet)
+                                            ? 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800'
+                                            : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+                                    }`}>
+                                        <ShieldCheck size={11} />
+                                        {(webhookConfig.webhook_secret || apiStatus?.envWebhookSecretSet)
+                                            ? 'HMAC Signature Protected'
+                                            : 'Webhook Secret Not Set Yet'}
+                                    </span>
+                                </div>
+
+                                {/* Webhook Endpoint URL Box */}
+                                <div className="p-4 rounded-2xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/40 dark:bg-violet-950/20 space-y-3">
+                                    <div className="space-y-1">
+                                        <label className="text-xs font-bold text-violet-800 dark:text-violet-300 flex items-center gap-1.5">
+                                            <Link2 size={13} /> Your Webhook Receiver URL (Paste into ERP Master Products)
+                                        </label>
+                                        <div className="flex items-center gap-2">
+                                            <input
+                                                type="text"
+                                                readOnly
+                                                value={webhookFullUrl}
+                                                className="flex-1 px-3 py-2 text-xs font-mono rounded-xl bg-white dark:bg-slate-900 border border-violet-200 dark:border-violet-800 text-slate-800 dark:text-slate-100 select-all"
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    navigator.clipboard.writeText(webhookFullUrl);
+                                                    setCopiedUrl(true);
+                                                    setTimeout(() => setCopiedUrl(false), 2000);
+                                                }}
+                                                className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl text-xs font-bold bg-violet-600 hover:bg-violet-700 text-white border-none cursor-pointer shrink-0"
+                                            >
+                                                {copiedUrl ? <Check size={13} /> : <Copy size={13} />}
+                                                {copiedUrl ? 'Copied' : 'Copy URL'}
+                                            </button>
+                                        </div>
+                                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                            In your ERP (<code>daraz.sajhacart.com.np</code>), go to <strong>Daraz Analysis → Master Products → API &amp; Webhooks → Webhooks</strong>, paste this URL (use your live public domain, not localhost), copy the generated <code>whsec_...</code> secret, and paste it below.
+                                        </p>
+                                    </div>
+
+                                    {/* Webhook Secret Input */}
+                                    <div className="space-y-1.5 pt-2 border-t border-violet-200/60 dark:border-violet-800/60">
+                                        <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                                            Webhook Signing Secret (<code>whsec_...</code>)
+                                        </label>
+                                        <input
+                                            type="password"
+                                            value={webhookConfig.webhook_secret}
+                                            onChange={(e) => setWebhookConfig(prev => ({ ...prev, webhook_secret: e.target.value }))}
+                                            placeholder="Paste whsec_... from ERP Master Products -> API & Webhooks"
+                                            className="w-full px-3.5 py-2 text-xs font-mono rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 focus:outline-hidden focus:border-violet-500"
+                                        />
+                                        <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 pt-1 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                checked={webhookConfig.auto_accept_new_products}
+                                                onChange={(e) => setWebhookConfig(prev => ({ ...prev, auto_accept_new_products: e.target.checked }))}
+                                                className="rounded cursor-pointer"
+                                            />
+                                            <span>Auto-insert new products from webhook at the <strong>TOP</strong> of the list</span>
+                                        </label>
+                                        <div className="flex justify-end pt-1">
+                                            <button
+                                                type="button"
+                                                disabled={saving}
+                                                onClick={handleSaveWebhookSettings}
+                                                className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white border-none cursor-pointer disabled:opacity-50"
+                                            >
+                                                {saving ? 'Saving...' : 'Save Webhook Settings'}
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* Recent Webhook Deliveries */}
+                                <div className="space-y-2">
+                                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                                        <Clock size={13} /> Recent Webhook Deliveries ({webhookLogs.length})
+                                    </h4>
+                                    {webhookLogs.length === 0 ? (
+                                        <div className="p-4 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 text-center text-xs text-slate-400">
+                                            No webhooks received yet. Click <strong>Test</strong> in ERP Master Products → API &amp; Webhooks to verify!
+                                        </div>
+                                    ) : (
+                                        <div className="max-h-44 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 divide-y divide-slate-100 dark:divide-slate-700/60">
+                                            {webhookLogs.slice(0, 10).map((log) => (
+                                                <div key={log.id} className="px-3 py-2 text-[11px] flex items-center justify-between gap-2 bg-slate-50/50 dark:bg-slate-900/30">
+                                                    <div className="min-w-0">
+                                                        <div className="flex items-center gap-1.5">
+                                                            <span className={`px-1.5 py-0.2 rounded font-bold text-[10px] ${
+                                                                log.ok
+                                                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                                                    : 'bg-red-100 text-red-700 dark:bg-red-950/50 dark:text-red-300'
+                                                            }`}>
+                                                                {log.event}
+                                                            </span>
+                                                            <span className="text-slate-400 text-[10px]">
+                                                                {new Date(log.received_at).toLocaleString()}
+                                                            </span>
+                                                        </div>
+                                                        <p className="text-slate-600 dark:text-slate-300 truncate mt-0.5" title={log.message}>
+                                                            {log.message}
+                                                        </p>
+                                                    </div>
+                                                    <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                                                        +{log.added} / ~{log.updated}
+                                                    </span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* Updated API v2 Documentation */}
+                                <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/40 space-y-3">
+                                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                                        <BookOpen size={14} className="text-indigo-600" /> Master Products API v2 Reference
+                                    </h4>
+                                    <div className="space-y-1.5 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                                        <p>
+                                            <strong>Endpoint:</strong>{' '}
+                                            <code className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px]">
+                                                GET {apiStatus?.apiUrl || 'https://www.daraz.sajhacart.com.np/api/public/marketplace/products'}
+                                            </code>
+                                        </p>
+                                        <p>
+                                            <strong>Auth Headers:</strong> <code>X-API-Key</code> &amp; <code>X-API-Secret</code> (stored server-side in <code>MP_API_KEY</code> / <code>MP_API_SECRET</code>).
+                                        </p>
+                                        <p>
+                                            <strong>Query Params:</strong> <code>scope=complete|all|qc_pass</code>, <code>limit=100</code>, <code>offset=0</code>, <code>product_id</code>, <code>product_ids</code>, <code>updated_since</code>.
+                                        </p>
+                                        <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
+                                            <strong>Important for Purchase Price &amp; Warnings:</strong> In ERP → <em>Daraz Analysis → Master Products → API &amp; Webhooks → API Keys</em>, turn <strong>ON</strong> <em>&ldquo;Include Purchase Price &amp; Cost History&rdquo;</em> for the key used here so the <strong>Purchase Price</strong> column and <strong>Red (Below Cost) / Light Yellow (&lt;10% Margin)</strong> price alerts stay populated.
+                                        </div>
+                                        <p>
+                                            <strong>Subscribed Webhook Events:</strong> <code>product.created</code>, <code>product.updated</code>, <code>price.updated</code>, <code>purchase_price.changed</code>, <code>webhook.test</code> (verified via <code>X-Webhook-Signature: sha256=...</code>).
+                                        </p>
+                                    </div>
+                                    <pre className="p-3 rounded-xl bg-slate-900 text-slate-100 text-[10px] font-mono overflow-x-auto leading-relaxed">{`{
+  "product_id": "16090",
+  "inventory_uuid": "uuid...",
+  "title": "Scalp Oil Applicator Comb...",
+  "price": 400,
+  "purchase_price": 260,
+  "pricing": { "daraz_price": 450, "website_price": 420, "fmarket_price": 400, "purchase_price": 260 },
+  "daraz": { "highlights_text": "Gentle bristles • Mess-free root applicator..." },
+  "facebook_marketplace": { "ready": true, "title": "...", "description": "...", "category": "Household", "price": 400 },
+  "last_purchase_price_change": { "old_price": 240, "new_price": 260, "diff_rs": 20, "diff_pct": 8.3 },
+  "images": ["https://..."]
+}`}</pre>
+                                </div>
+                            </div>
+                        )}
                     </div>
                 </div>
             </div>
@@ -1553,8 +2207,21 @@ function ProfileCardEditor({
         setIsDirty(false);
     }, [profile]);
 
+    const isDefaultInvalid = name.trim().toLowerCase() === 'default' || name.trim().length === 0;
+    const isSavedAsDefault = !isRealMarketplaceProfile(profile);
+
     return (
-        <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/40 space-y-3">
+        <div className={`p-4 rounded-2xl border space-y-3 ${
+            isSavedAsDefault
+                ? 'border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20'
+                : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/40'
+        }`}>
+            {isSavedAsDefault && (
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-800 dark:text-amber-300">
+                    <AlertTriangle size={13} className="text-amber-600 shrink-0" />
+                    <span>&ldquo;Default&rdquo; cannot be used for Bulk Listing — rename this to your real profile name and click Save Changes (existing listings will migrate automatically).</span>
+                </div>
+            )}
             <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 flex-1">
                     <label className="text-[11px] font-bold uppercase text-slate-400">Profile Name:</label>
@@ -1565,7 +2232,12 @@ function ProfileCardEditor({
                             setName(e.target.value);
                             setIsDirty(true);
                         }}
-                        className="px-2.5 py-1 text-xs font-bold rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 max-w-xs focus:outline-hidden"
+                        placeholder="Enter real profile name (e.g. Bagmati Traders)"
+                        className={`px-2.5 py-1 text-xs font-bold rounded-lg bg-white dark:bg-slate-800 border text-slate-800 dark:text-slate-100 max-w-xs focus:outline-hidden ${
+                            isDefaultInvalid
+                                ? 'border-amber-400 focus:border-amber-500'
+                                : 'border-slate-200 dark:border-slate-700 focus:border-indigo-500'
+                        }`}
                     />
                 </div>
 
@@ -1582,10 +2254,16 @@ function ProfileCardEditor({
                 </div>
             </div>
 
+            {isDirty && isDefaultInvalid && (
+                <p className="text-[11px] font-semibold text-red-600 dark:text-red-400">
+                    Profile name cannot be empty or &ldquo;Default&rdquo;.
+                </p>
+            )}
+
             {/* Field Name: "Last Description" */}
             <div className="space-y-1">
                 <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                    Last Description ({name}):
+                    Last Description ({name || 'Profile'}):
                 </label>
                 <textarea
                     rows={2}
@@ -1601,7 +2279,7 @@ function ProfileCardEditor({
 
             <div className="flex justify-end">
                 <button
-                    disabled={!isDirty}
+                    disabled={!isDirty || isDefaultInvalid}
                     onClick={() => {
                         onSave(name, lastDesc);
                         setIsDirty(false);
@@ -1649,10 +2327,10 @@ function AddListModal({
     const [profileRows, setProfileRows] = useState<Record<string, { title: string; price: string | number }>>(() => {
         const initial: Record<string, { title: string; price: string | number }> = {};
         for (const p of profiles) {
-            const existing = product?.profile_data?.[p.name];
+            const existing = product ? getProfileEntry(product, p.name) : null;
             initial[p.name] = {
                 title: existing?.title || '',
-                price: existing?.price ?? ''
+                price: existing?.price ? existing.price : ''
             };
         }
         return initial;
@@ -1665,8 +2343,12 @@ function AddListModal({
         return ['', ''];
     });
 
-    // Description, Category, Condition (New), Location (Kathmandu default)
+    // Description, Highlights, Purchase Price, Category, Condition (New), Location (Kathmandu default)
     const [baseDescription, setBaseDescription] = useState(product?.description || '');
+    const [highlights, setHighlights] = useState(product?.highlights || '');
+    const [purchasePriceInput, setPurchasePriceInput] = useState<string>(
+        product?.purchase_price != null && product.purchase_price > 0 ? String(product.purchase_price) : ''
+    );
     const [category, setCategory] = useState(product?.category || categories[0]?.name || 'Electronics');
     const [condition] = useState('New'); // Always 'New'
     const [location, setLocation] = useState(product?.location || 'Kathmandu');
@@ -1828,10 +2510,13 @@ function AddListModal({
                 }
             }
 
+            const parsedPurchase = purchasePriceInput.trim() ? Number(purchasePriceInput) : null;
             const payload: any = {
                 id: product?.id,
                 inventory_id: inventoryId,
                 description: baseDescription.trim(),
+                highlights: highlights.trim(),
+                purchase_price: parsedPurchase && Number.isFinite(parsedPurchase) && parsedPurchase > 0 ? parsedPurchase : null,
                 category,
                 condition: 'New',
                 location,
@@ -2141,6 +2826,31 @@ function AddListModal({
                         />
                     </div>
 
+                    {/* Section 3b: Purchase Price & Product Highlights */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div className="space-y-1">
+                            <label className="text-[11px] font-bold text-slate-500">Purchase Price (Rs.)</label>
+                            <input
+                                type="number"
+                                step="any"
+                                value={purchasePriceInput}
+                                onChange={(e) => setPurchasePriceInput(e.target.value)}
+                                placeholder="e.g. 260 (auto-synced from ERP)"
+                                className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 focus:outline-hidden focus:border-indigo-500"
+                            />
+                        </div>
+                        <div className="sm:col-span-2 space-y-1">
+                            <label className="text-[11px] font-bold text-slate-500">Product Highlights (shown below product name)</label>
+                            <input
+                                type="text"
+                                value={highlights}
+                                onChange={(e) => setHighlights(e.target.value)}
+                                placeholder="Feature 1 • Feature 2 • Feature 3..."
+                                className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 focus:outline-hidden focus:border-indigo-500"
+                            />
+                        </div>
+                    </div>
+
                     {/* Section 4: Category, Condition, Location */}
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                         {/* Category Dropdown */}
@@ -2218,6 +2928,7 @@ function LaunchBulkListingModal({
     profiles,
     imageFolderSetting,
     companionOnline,
+    onOpenProfileSettings,
     onLaunched,
     onClose
 }: {
@@ -2225,32 +2936,56 @@ function LaunchBulkListingModal({
     profiles: MarketplaceProfile[];
     imageFolderSetting: ImageFolderSetting;
     companionOnline: boolean | null;
+    onOpenProfileSettings: () => void;
     onLaunched: (profileName: string) => Promise<void>;
     onClose: () => void;
 }) {
-    const [targetProfile, setTargetProfile] = useState(profiles[0]?.name || 'Default');
+    const validProfiles = useMemo(() => profiles.filter(isRealMarketplaceProfile), [profiles]);
+    const [targetProfile, setTargetProfile] = useState(validProfiles[0]?.name || '');
     const [batchSize, setBatchSize] = useState<number>(3);
     const [publishMode, setPublishMode] = useState<'manual' | 'auto'>('manual');
     const [runBackground, setRunBackground] = useState<boolean>(false);
     const [isLaunching, setIsLaunching] = useState(false);
     const [launchError, setLaunchError] = useState('');
 
+    useEffect(() => {
+        if (validProfiles.length > 0 && !validProfiles.some((p) => p.name === targetProfile)) {
+            setTargetProfile(validProfiles[0].name);
+        } else if (validProfiles.length === 0) {
+            setTargetProfile('');
+        }
+    }, [validProfiles, targetProfile]);
+
+    const canLaunch = validProfiles.length > 0 && isRealMarketplaceProfile(targetProfile);
+
     const handleLaunch = async () => {
+        if (!canLaunch) {
+            setLaunchError('A real Marketplace Profile name (not "Default") is required before launching Bulk Listing.');
+            return;
+        }
         setIsLaunching(true);
         setLaunchError('');
 
-        // Prepare listings mapped to the selected profile's title, price, and appended last description
+        const chosenProfObj = validProfiles.find((p) => p.name === targetProfile);
+        const profLastDesc = (chosenProfObj?.last_description || '').trim();
+
+        // Prepare listings mapped to the selected real profile's title, price, and description
         const mappedListings = selectedProducts.map((p, idx) => {
-            const pData = p.profile_data?.[targetProfile] || Object.values(p.profile_data || {})[0] || {};
+            const pData = getProfileEntry(p, targetProfile);
             const title = pData.title || p.description?.slice(0, 30) || 'Untitled Item';
             const price = pData.price || 0;
-            const description = pData.final_description || p.description || '';
+            const baseDesc = pData.final_description || p.description || '';
+            const description =
+                profLastDesc && !baseDesc.includes(profLastDesc)
+                    ? [baseDesc, profLastDesc].filter(Boolean).join('\n\n')
+                    : baseDesc;
 
             const cleanImages = (p.images || []).map(u => (typeof u === 'string' ? u.trim() : '')).filter(Boolean);
 
             return {
                 id: idx + 1,
                 productId: p.id,
+                profileName: targetProfile,
                 title,
                 price,
                 category: p.category || 'General',
@@ -2328,21 +3063,40 @@ function LaunchBulkListingModal({
                 )}
 
                 <div className="space-y-4">
-                    {/* Choose Marketplace Profile */}
+                    {/* Choose Marketplace Profile (real profiles only — never "Default") */}
                     <div className="space-y-1.5">
                         <label className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between">
                             <span>Marketplace Profile:</span>
-                            <span className="text-[11px] text-slate-400 font-normal">Uses this profile's title, price & last description</span>
+                            <span className="text-[11px] text-slate-400 font-normal">Uses this profile&apos;s title, price &amp; last description</span>
                         </label>
-                        <select
-                            value={targetProfile}
-                            onChange={(e) => setTargetProfile(e.target.value)}
-                            className="w-full p-2.5 rounded-xl text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold focus:outline-hidden"
-                        >
-                            {profiles.map(p => (
-                                <option key={p.id} value={p.name}>{p.name}</option>
-                            ))}
-                        </select>
+                        {validProfiles.length === 0 ? (
+                            <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300 space-y-2">
+                                <div className="font-bold flex items-center gap-1.5">
+                                    <AlertTriangle size={14} className="shrink-0" />
+                                    <span>No Real Profile Added Yet</span>
+                                </div>
+                                <p className="text-[11px] leading-relaxed">
+                                    You cannot launch Bulk Listing with &ldquo;Default&rdquo;. Add your real Facebook Marketplace profile name in Settings first.
+                                </p>
+                                <button
+                                    type="button"
+                                    onClick={onOpenProfileSettings}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold bg-red-600 hover:bg-red-700 text-white border-none cursor-pointer"
+                                >
+                                    <SettingsIcon size={12} /> Open Marketplace Profile Settings
+                                </button>
+                            </div>
+                        ) : (
+                            <select
+                                value={targetProfile}
+                                onChange={(e) => setTargetProfile(e.target.value)}
+                                className="w-full p-2.5 rounded-xl text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold focus:outline-hidden"
+                            >
+                                {validProfiles.map(p => (
+                                    <option key={p.id} value={p.name}>{p.name}</option>
+                                ))}
+                            </select>
+                        )}
                     </div>
 
                     {/* Batch Size (Tabs to open) */}
@@ -2433,9 +3187,9 @@ function LaunchBulkListingModal({
                         Cancel
                     </button>
                     <button
-                        disabled={isLaunching}
+                        disabled={isLaunching || !canLaunch}
                         onClick={handleLaunch}
-                        className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 shadow-md shadow-emerald-500/20 active:scale-95 transition-all border-none cursor-pointer disabled:opacity-50"
+                        className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 shadow-md shadow-emerald-500/20 active:scale-95 transition-all border-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                         {isLaunching ? <RefreshCw size={14} className="animate-spin" /> : <Play size={14} className="fill-white" />}
                         {isLaunching ? 'Launching Chrome...' : `Launch Batch (${Math.min(batchSize, selectedProducts.length)})`}
@@ -2492,15 +3246,35 @@ function ViewProductModal({
                         <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 font-semibold">
                             Condition: {product.condition || 'New'}
                         </span>
+                        {product.purchase_price && product.purchase_price > 0 && (
+                            <span className="px-2.5 py-1 rounded-lg bg-slate-900 text-white dark:bg-slate-700 font-bold">
+                                Purchase Cost: Rs. {Number(product.purchase_price).toLocaleString()}
+                            </span>
+                        )}
                     </div>
+
+                    {/* Product Highlights */}
+                    {product.highlights && product.highlights.trim().length > 0 && (
+                        <div className="p-3.5 rounded-2xl border border-amber-200/70 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/20 space-y-1.5">
+                            <label className="text-[11px] font-bold uppercase text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                                <Sparkles size={12} /> Product Highlights
+                            </label>
+                            <ul className="list-disc pl-4 space-y-1 text-xs text-slate-700 dark:text-slate-200">
+                                {product.highlights.split(' • ').filter(Boolean).map((item, idx) => (
+                                    <li key={idx}>{item}</li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
 
                     {/* Profiles details */}
                     <div className="space-y-3">
                         <label className="text-xs font-bold uppercase text-slate-400 block">Variations By Profile</label>
                         <div className="space-y-3">
-                            {profiles.map(prof => {
-                                const pData = product.profile_data?.[prof.name] || {};
+                            {(profiles.length > 0 ? profiles : [{ id: '_fallback', name: 'Listing' }]).map(prof => {
+                                const pData = getProfileEntry(product, prof.id === '_fallback' ? undefined : prof.name);
                                 const isComplete = product.status_map?.[prof.name] === 'completed';
+                                const margin = evaluatePriceMargin(pData.price, product.purchase_price);
                                 return (
                                     <div key={prof.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/30 space-y-2">
                                         <div className="flex items-center justify-between">
@@ -2517,9 +3291,27 @@ function ViewProductModal({
                                         <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
                                             {pData.title || 'Untitled'}
                                         </p>
-                                        <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                                            Price: Rs. {pData.price || 0}
-                                        </p>
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                            <span className={`text-xs font-bold ${
+                                                margin.level === 'loss'
+                                                    ? 'text-red-600 dark:text-red-400'
+                                                    : margin.level === 'low'
+                                                    ? 'text-amber-700 dark:text-yellow-300'
+                                                    : 'text-emerald-600 dark:text-emerald-400'
+                                            }`}>
+                                                Price: Rs. {pData.price || 0}
+                                            </span>
+                                            {margin.level === 'loss' && (
+                                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300">
+                                                    <AlertTriangle size={10} /> Below Purchase Cost (-Rs. {Math.abs(margin.diffRs || 0)})
+                                                </span>
+                                            )}
+                                            {margin.level === 'low' && (
+                                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-yellow-100 text-amber-800 dark:bg-yellow-900/40 dark:text-yellow-200">
+                                                    Low Margin (+{margin.marginPct}%, &lt;10%)
+                                                </span>
+                                            )}
+                                        </div>
 
                                         {pData.final_description && (
                                             <div className="pt-2 border-t border-slate-200/60 dark:border-slate-700/60">

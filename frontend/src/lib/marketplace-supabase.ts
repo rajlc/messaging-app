@@ -1,5 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
 import { getInvSupabaseClient } from '@/lib/inv-supabase';
+import {
+    upsertMasterProductsToSupabase,
+    type MasterApiProduct,
+    type MasterPurchasePriceChange,
+} from '@/lib/marketplace-sync-helper';
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://jrcluodakvudjkwlrrxi.supabase.co';
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpyY2x1b2Rha3Z1ZGprd2xycnhpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjkxODQ3NzgsImV4cCI6MjA4NDc2MDc3OH0.XtZdrmmG1YUAj22GPCZB0E48TtY-CdPlmdIGZYECk0s';
@@ -10,6 +15,12 @@ export interface MarketplaceProfile {
     id: string;
     name: string;
     last_description?: string;
+}
+
+export function isRealMarketplaceProfile(profile?: { name?: string } | string | null): boolean {
+    const raw = typeof profile === 'string' ? profile : profile?.name;
+    const trimmed = String(raw || '').trim();
+    return trimmed.length > 0 && trimmed.toLowerCase() !== 'default';
 }
 
 export interface MarketplaceCategory {
@@ -30,7 +41,19 @@ export interface ImageFolderSetting {
 export interface ProductItem {
     id: string;
     inventory_id?: string | null;
+    inventory_uuid?: string | null;
     description: string;
+    highlights?: string;
+    purchase_price?: number | null;
+    purchase_price_source?: string | null;
+    last_purchase_price_change?: MasterPurchasePriceChange | null;
+    daraz_price?: number | null;
+    website_price?: number | null;
+    stock_qty?: number | null;
+    in_stock?: boolean | null;
+    webhook_received_at?: string | null;
+    webhook_updated_at?: string | null;
+    is_webhook_new?: boolean;
     category: string;
     condition: string;
     location: string;
@@ -38,6 +61,25 @@ export interface ProductItem {
     profile_data: Record<string, any>;
     status_map: Record<string, 'pending' | 'completed'>;
     created_at?: string;
+    updated_at?: string;
+}
+
+export interface WebhookConfigSetting {
+    webhook_secret: string;
+    auto_accept_new_products: boolean;
+    updated_at?: string;
+}
+
+export interface WebhookLogEntry {
+    id: string;
+    event: string;
+    received_at: string;
+    ok: boolean;
+    added: number;
+    updated: number;
+    skipped: number;
+    message: string;
+    product_id?: string | null;
 }
 
 export interface InventoryProductRef {
@@ -68,28 +110,15 @@ export async function fetchMarketplaceSettings(): Promise<{
             marketplaceSupabase.from('marketplace_locations').select('*').order('name', { ascending: true }),
         ]);
 
-        let profiles = (profRes.data || []) as MarketplaceProfile[];
-        let categories = (catRes.data || []) as MarketplaceCategory[];
-        let locations = (locRes.data || []) as MarketplaceLocation[];
-
-        // If profiles is empty, ensure at least 'Default' exists
-        if (profiles.length === 0) {
-            const { data } = await marketplaceSupabase.from('marketplace_profiles').insert({
-                name: 'Default',
-                last_description: ''
-            }).select();
-            if (data && data.length > 0) {
-                profiles = data as MarketplaceProfile[];
-            } else {
-                profiles = [{ id: 'default', name: 'Default', last_description: '' }];
-            }
-        }
+        const profiles = (profRes.data || []) as MarketplaceProfile[];
+        const categories = (catRes.data || []) as MarketplaceCategory[];
+        const locations = (locRes.data || []) as MarketplaceLocation[];
 
         return { profiles, categories, locations };
     } catch (e) {
         console.error('[Marketplace Supabase] Error fetching settings:', e);
         return {
-            profiles: [{ id: 'default', name: 'Default', last_description: '' }],
+            profiles: [],
             categories: [],
             locations: [{ id: 'loc-1', name: 'Kathmandu' }]
         };
@@ -97,9 +126,14 @@ export async function fetchMarketplaceSettings(): Promise<{
 }
 
 export async function addMarketplaceProfile(name: string, last_description: string = ''): Promise<MarketplaceProfile | null> {
+    const cleanName = name.trim();
+    if (!cleanName || cleanName.toLowerCase() === 'default') {
+        throw new Error('Profile name cannot be "Default". Please enter a real Marketplace profile name.');
+    }
+
     const { data, error } = await marketplaceSupabase
         .from('marketplace_profiles')
-        .insert({ name: name.trim(), last_description: last_description.trim() })
+        .insert({ name: cleanName, last_description: last_description.trim() })
         .select()
         .single();
 
@@ -110,11 +144,24 @@ export async function addMarketplaceProfile(name: string, last_description: stri
     return data as MarketplaceProfile;
 }
 
-export async function updateMarketplaceProfile(id: string, name: string, last_description: string = ''): Promise<boolean> {
+export async function updateMarketplaceProfile(id: string, name: string, last_description: string = ''): Promise<{ migrated: number }> {
+    const cleanName = name.trim();
+    if (!cleanName || cleanName.toLowerCase() === 'default') {
+        throw new Error('Profile name cannot be "Default". Please enter a real Marketplace profile name.');
+    }
+
+    // Check previous profile name so we can migrate existing product profile_data & status_map seamlessly
+    const { data: prevProf } = await marketplaceSupabase
+        .from('marketplace_profiles')
+        .select('name')
+        .eq('id', id)
+        .maybeSingle();
+    const oldName = String(prevProf?.name || '').trim();
+
     const { error } = await marketplaceSupabase
         .from('marketplace_profiles')
         .update({
-            name: name.trim(),
+            name: cleanName,
             last_description: last_description.trim(),
             updated_at: new Date().toISOString()
         })
@@ -124,7 +171,50 @@ export async function updateMarketplaceProfile(id: string, name: string, last_de
         console.error('[Marketplace Supabase] Update profile error:', error);
         throw new Error(error.message);
     }
-    return true;
+
+    let migrated = 0;
+    if (oldName && oldName !== cleanName) {
+        try {
+            const { data: allRows } = await marketplaceSupabase
+                .from('marketplace_products')
+                .select('id, profile_data, status_map');
+
+            const rowsToMigrate = (allRows || []).filter((r: any) => {
+                const hasPD = r.profile_data && Object.prototype.hasOwnProperty.call(r.profile_data, oldName);
+                const hasStatus = r.status_map && Object.prototype.hasOwnProperty.call(r.status_map, oldName);
+                return hasPD || hasStatus;
+            });
+
+            // Migrate in parallel batches of 25 for speed
+            const BATCH = 25;
+            for (let i = 0; i < rowsToMigrate.length; i += BATCH) {
+                const slice = rowsToMigrate.slice(i, i + BATCH);
+                await Promise.all(
+                    slice.map(async (r: any) => {
+                        const nextPD = { ...(r.profile_data || {}) };
+                        if (Object.prototype.hasOwnProperty.call(nextPD, oldName)) {
+                            if (!nextPD[cleanName]) nextPD[cleanName] = nextPD[oldName];
+                            delete nextPD[oldName];
+                        }
+                        const nextStatus = { ...(r.status_map || {}) };
+                        if (Object.prototype.hasOwnProperty.call(nextStatus, oldName)) {
+                            if (!nextStatus[cleanName]) nextStatus[cleanName] = nextStatus[oldName];
+                            delete nextStatus[oldName];
+                        }
+                        const { error: uErr } = await marketplaceSupabase
+                            .from('marketplace_products')
+                            .update({ profile_data: nextPD, status_map: nextStatus })
+                            .eq('id', r.id);
+                        if (!uErr) migrated++;
+                    })
+                );
+            }
+        } catch (e) {
+            console.warn('[Marketplace Supabase] Profile key migration warning:', e);
+        }
+    }
+
+    return { migrated };
 }
 
 export async function deleteMarketplaceProfile(id: string): Promise<boolean> {
@@ -194,12 +284,48 @@ export async function deleteMarketplaceLocation(id: string): Promise<boolean> {
     return true;
 }
 
+async function upsertSettingRow(key: string, value: string): Promise<void> {
+    const now = new Date().toISOString();
+    const { data: existing, error: selErr } = await marketplaceSupabase
+        .from('settings')
+        .select('key')
+        .eq('key', key)
+        .limit(1)
+        .maybeSingle();
+
+    if (selErr) {
+        console.error(`[Marketplace Supabase] Select setting ${key} error:`, selErr);
+        throw new Error(selErr.message);
+    }
+
+    if (existing) {
+        const { error: updErr } = await marketplaceSupabase
+            .from('settings')
+            .update({ value, updated_at: now })
+            .eq('key', key);
+        if (updErr) {
+            console.error(`[Marketplace Supabase] Update setting ${key} error:`, updErr);
+            throw new Error(updErr.message);
+        }
+    } else {
+        const { error: insErr } = await marketplaceSupabase
+            .from('settings')
+            .insert({ key, value, updated_at: now });
+        if (insErr) {
+            console.error(`[Marketplace Supabase] Insert setting ${key} error:`, insErr);
+            throw new Error(insErr.message);
+        }
+    }
+}
+
 export async function fetchImageFolderSetting(): Promise<ImageFolderSetting> {
     try {
-        const { data, error } = await marketplaceSupabase
+        const { data } = await marketplaceSupabase
             .from('settings')
             .select('value')
             .eq('key', 'MARKETPLACE_IMAGE_FOLDER')
+            .order('updated_at', { ascending: false })
+            .limit(1)
             .maybeSingle();
 
         if (data && data.value) {
@@ -215,19 +341,60 @@ export async function fetchImageFolderSetting(): Promise<ImageFolderSetting> {
 }
 
 export async function saveImageFolderSetting(setting: ImageFolderSetting): Promise<boolean> {
-    const { error } = await marketplaceSupabase
-        .from('settings')
-        .upsert({
-            key: 'MARKETPLACE_IMAGE_FOLDER',
-            value: JSON.stringify(setting),
-            updated_at: new Date().toISOString()
-        }, { onConflict: 'key' });
-
-    if (error) {
-        console.error('[Marketplace Supabase] Save image folder error:', error);
-        throw new Error(error.message);
-    }
+    await upsertSettingRow('MARKETPLACE_IMAGE_FOLDER', JSON.stringify(setting));
     return true;
+}
+
+export async function fetchWebhookConfig(): Promise<WebhookConfigSetting> {
+    try {
+        const { data } = await marketplaceSupabase
+            .from('settings')
+            .select('value')
+            .eq('key', 'MARKETPLACE_WEBHOOK_CONFIG')
+            .order('updated_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+        if (data?.value) {
+            const parsed = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
+            return {
+                webhook_secret: String(parsed?.webhook_secret || ''),
+                auto_accept_new_products: parsed?.auto_accept_new_products !== false,
+                updated_at: parsed?.updated_at,
+            };
+        }
+    } catch (e) {
+        console.error('[Marketplace Supabase] Error loading webhook config:', e);
+    }
+    return { webhook_secret: '', auto_accept_new_products: true };
+}
+
+export async function saveWebhookConfig(config: WebhookConfigSetting): Promise<boolean> {
+    const payload: WebhookConfigSetting = {
+        webhook_secret: String(config.webhook_secret || '').trim(),
+        auto_accept_new_products: config.auto_accept_new_products !== false,
+        updated_at: new Date().toISOString(),
+    };
+    await upsertSettingRow('MARKETPLACE_WEBHOOK_CONFIG', JSON.stringify(payload));
+    return true;
+}
+
+export async function fetchWebhookLogs(): Promise<WebhookLogEntry[]> {
+    try {
+        const { data } = await marketplaceSupabase
+            .from('settings')
+            .select('value')
+            .eq('key', 'MARKETPLACE_WEBHOOK_LOGS')
+            .order('updated_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+        if (data?.value) {
+            const parsed = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
+            return Array.isArray(parsed) ? parsed : [];
+        }
+    } catch (e) {
+        console.error('[Marketplace Supabase] Error loading webhook logs:', e);
+    }
+    return [];
 }
 
 /* ─────────────────── INVENTORY INTEGRATION API ─────────────────── */
@@ -339,6 +506,41 @@ export async function updateInventoryMarketplaceStatus(inventoryId: string | num
 
 /* ─────────────────── PRODUCTS API ─────────────────── */
 
+function mapRowToProductItem(row: any): ProductItem {
+    const pd = row.profile_data || {};
+    const rawPurchase = pd._purchase_price;
+    const purchase_price =
+        rawPurchase !== undefined && rawPurchase !== null && Number.isFinite(Number(rawPurchase)) && Number(rawPurchase) > 0
+            ? Number(rawPurchase)
+            : null;
+
+    return {
+        id: row.id,
+        inventory_id: row.inventory_id || pd._inventory_id || null,
+        inventory_uuid: pd._inventory_uuid || null,
+        description: row.description || '',
+        highlights: typeof pd._highlights === 'string' ? pd._highlights : '',
+        purchase_price,
+        purchase_price_source: pd._purchase_price_source || null,
+        last_purchase_price_change: pd._last_purchase_price_change || null,
+        daraz_price: pd._daraz_price != null ? Number(pd._daraz_price) : null,
+        website_price: pd._website_price != null ? Number(pd._website_price) : null,
+        stock_qty: pd._stock_qty != null ? Number(pd._stock_qty) : null,
+        in_stock: pd._in_stock != null ? Boolean(pd._in_stock) : null,
+        webhook_received_at: pd._webhook_received_at || null,
+        webhook_updated_at: pd._webhook_updated_at || null,
+        is_webhook_new: Boolean(pd._is_webhook_new),
+        category: row.category || 'General',
+        condition: row.condition || 'New',
+        location: row.location || 'Kathmandu',
+        images: Array.isArray(row.images) ? row.images : [],
+        profile_data: pd,
+        status_map: row.status_map || {},
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    };
+}
+
 export async function fetchMarketplaceProducts(): Promise<ProductItem[]> {
     try {
         const { data, error } = await marketplaceSupabase
@@ -350,18 +552,20 @@ export async function fetchMarketplaceProducts(): Promise<ProductItem[]> {
             console.error('[Marketplace Supabase] fetchProducts error:', error);
             return [];
         }
-        return (data || []).map((row: any) => ({
-            id: row.id,
-            inventory_id: row.inventory_id || row.profile_data?._inventory_id || null,
-            description: row.description || '',
-            category: row.category || 'General',
-            condition: row.condition || 'New',
-            location: row.location || 'Kathmandu',
-            images: Array.isArray(row.images) ? row.images : [],
-            profile_data: row.profile_data || {},
-            status_map: row.status_map || {},
-            created_at: row.created_at,
-        })) as ProductItem[];
+        const mapped = (data || []).map(mapRowToProductItem);
+        // Always ensure new products received via webhook appear at the TOP of the list
+        mapped.sort((a, b) => {
+            const aTime = Math.max(
+                a.webhook_received_at ? Date.parse(a.webhook_received_at) || 0 : 0,
+                a.created_at ? Date.parse(a.created_at) || 0 : 0
+            );
+            const bTime = Math.max(
+                b.webhook_received_at ? Date.parse(b.webhook_received_at) || 0 : 0,
+                b.created_at ? Date.parse(b.created_at) || 0 : 0
+            );
+            return bTime - aTime;
+        });
+        return mapped;
     } catch (e) {
         console.error('[Marketplace Supabase] fetchProducts exception:', e);
         return [];
@@ -371,8 +575,7 @@ export async function fetchMarketplaceProducts(): Promise<ProductItem[]> {
 export async function saveMarketplaceProduct(product: Partial<ProductItem>): Promise<ProductItem> {
     const profileData = { ...(product.profile_data || {}) };
 
-    // When editing an existing item, remember which fields the user changed by hand
-    // so a later "Sync API" does not overwrite them.
+    // When editing an existing item, preserve API/webhook metadata & remember manual edit locks
     if (product.id && !product.id.startsWith('mp-temp')) {
         const { data: prevRow } = await marketplaceSupabase
             .from('marketplace_products')
@@ -380,7 +583,26 @@ export async function saveMarketplaceProduct(product: Partial<ProductItem>): Pro
             .eq('id', product.id)
             .maybeSingle();
         const prev: any = prevRow?.profile_data || {};
-        if (prev._source) profileData._source = prev._source;
+        for (const metaKey of [
+            '_source',
+            '_inventory_uuid',
+            '_purchase_price',
+            '_purchase_price_source',
+            '_last_purchase_price_change',
+            '_highlights',
+            '_daraz_price',
+            '_website_price',
+            '_stock_qty',
+            '_in_stock',
+            '_webhook_received_at',
+            '_webhook_updated_at',
+            '_is_webhook_new',
+            '_webhook_event',
+        ]) {
+            if (prev[metaKey] !== undefined && profileData[metaKey] === undefined) {
+                profileData[metaKey] = prev[metaKey];
+            }
+        }
         const locked: Record<string, boolean> = { ...(prev._locked || {}) };
         for (const k of Object.keys(profileData)) {
             if (k.startsWith('_') || !prev[k]) continue;
@@ -392,6 +614,14 @@ export async function saveMarketplaceProduct(product: Partial<ProductItem>): Pro
             if ((product.category || '') !== (prevRow.category || '')) locked.category = true;
         }
         if (Object.keys(locked).length) profileData._locked = locked;
+    }
+
+    if (product.purchase_price !== undefined) {
+        const pp = product.purchase_price === null ? null : Number(product.purchase_price);
+        profileData._purchase_price = pp !== null && Number.isFinite(pp) && pp > 0 ? pp : null;
+    }
+    if (product.highlights !== undefined) {
+        profileData._highlights = String(product.highlights || '').trim();
     }
     if (product.inventory_id) {
         const cleanInvId = String(product.inventory_id).trim();
@@ -433,10 +663,7 @@ export async function saveMarketplaceProduct(product: Partial<ProductItem>): Pro
             .single();
 
         if (error) throw new Error(error.message);
-        savedItem = {
-            ...data,
-            inventory_id: data.inventory_id || data.profile_data?._inventory_id || null
-        } as ProductItem;
+        savedItem = mapRowToProductItem(data);
     } else {
         const { data, error } = await marketplaceSupabase
             .from('marketplace_products')
@@ -445,10 +672,7 @@ export async function saveMarketplaceProduct(product: Partial<ProductItem>): Pro
             .single();
 
         if (error) throw new Error(error.message);
-        savedItem = {
-            ...data,
-            inventory_id: data.inventory_id || data.profile_data?._inventory_id || null
-        } as ProductItem;
+        savedItem = mapRowToProductItem(data);
     }
 
     // Auto update inventory status to Done if linked
@@ -515,78 +739,28 @@ export async function batchUpdateProductStatus(productIds: string[], targetProfi
     return true;
 }
 
-/* ─────────────────── FACEBOOK MARKETPLACE API SYNC ─────────────────── */
+/* ─────────────────── MASTER PRODUCTS API v2 SYNC ─────────────────── */
 
-export interface ApiSyncProduct {
-    product_id: string;
-    title: string;
-    description: string;
-    category: string;
-    price: number;
-    images: string[];
-}
+export type ApiSyncProduct = MasterApiProduct;
 
 /**
- * Upsert products coming from the Marketplace API.
- * Matched by inventory product id (profile_data._inventory_id).
- * Existing rows keep their status_map / location; content is refreshed from the API.
+ * Upsert products coming from the ERP Master Products Public API.
+ * Matched by inventory code (_inventory_id) or UUID (_inventory_uuid).
+ * Preserves status_map / location; refreshes purchase_price, highlights, prices & content.
  */
 export async function syncApiProductsToListing(
     apiProducts: ApiSyncProduct[],
     profiles: MarketplaceProfile[],
     existing: ProductItem[]
 ): Promise<{ added: number; updated: number; failed: number }> {
-    const byInv = new Map<string, ProductItem>();
-    for (const p of existing) {
-        if (p.inventory_id) byInv.set(String(p.inventory_id).trim(), p);
-    }
-
-    let added = 0, updated = 0, failed = 0;
-    const profileNames = profiles.length ? profiles.map(p => p.name) : ['Default'];
-
-    for (const ap of apiProducts) {
-        const invId = String(ap.product_id).trim();
-        const prev = byInv.get(invId);
-        const images = (ap.images || []).filter(Boolean);
-
-        // API description already contains the seller contact end-text → use as final description
-        const locked: Record<string, boolean> = (prev?.profile_data as any)?._locked || {};
-        const prevPD: Record<string, any> = prev?.profile_data || {};
-        const profile_data: Record<string, any> = { _inventory_id: invId, _source: 'facebook-api' };
-        if (Object.keys(locked).length) profile_data._locked = locked;
-        for (const name of profileNames) {
-            profile_data[name] = {
-                title: locked.title && prevPD[name]?.title ? prevPD[name].title : ap.title,
-                price: locked.price && prevPD[name]?.price !== undefined ? prevPD[name].price : (Number(ap.price) || 0),
-                final_description: locked.description && prevPD[name]?.final_description !== undefined
-                    ? prevPD[name].final_description
-                    : (ap.description || ''),
-            };
-        }
-
-        const status_map: Record<string, 'pending' | 'completed'> = { ...(prev?.status_map || {}) };
-        for (const name of profileNames) if (!status_map[name]) status_map[name] = 'pending';
-
-        const payload: any = {
-            description: locked.description && prev ? prev.description : (ap.description || ''),
-            category: locked.category && prev ? prev.category : (ap.category || 'General'),
-            condition: 'New',
-            location: prev?.location || 'Kathmandu',
-            images,
-            profile_data,
-            status_map,
-            updated_at: new Date().toISOString(),
-        };
-
-        const q = prev
-            ? marketplaceSupabase.from('marketplace_products').update(payload).eq('id', prev.id)
-            : marketplaceSupabase.from('marketplace_products').insert(payload);
-        const { error } = await q;
-        if (error) {
-            console.error('[Marketplace API Sync] failed for', invId, error);
-            failed++;
-        } else if (prev) updated++;
-        else added++;
-    }
-    return { added, updated, failed };
+    const realNames = profiles.filter(isRealMarketplaceProfile).map((p) => p.name);
+    const profileNames = realNames.length > 0 ? realNames : (profiles.length ? profiles.map((p) => p.name) : ['Default']);
+    const result = await upsertMasterProductsToSupabase(
+        marketplaceSupabase,
+        apiProducts,
+        profileNames,
+        existing,
+        { fromWebhook: false, insertIfMissing: true }
+    );
+    return { added: result.added, updated: result.updated, failed: result.failed };
 }
