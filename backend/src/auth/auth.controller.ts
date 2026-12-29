@@ -6,6 +6,15 @@ import { AuthGuard } from '@nestjs/passport'; // We can use 'local' or manual
 export class AuthController {
     constructor(private authService: AuthService) { }
 
+    @UseGuards(AuthGuard('jwt'))
+    @Get('me')
+    async me(@Request() req) {
+        return {
+            authenticated: true,
+            user: req.user,
+        };
+    }
+
     @Post('login')
     async login(@Body() body) {
         const user = await this.authService.validateUser(body.email, body.password);

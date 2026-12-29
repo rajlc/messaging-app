@@ -575,7 +575,19 @@ function UnifiedInboxContent() {
     });
 
     socketRef.current.on('incomingMessage', (message: any) => {
-      if (user && user.role === 'user') {
+      // Strict multivendor & logged-in user Marketplace ownership isolation
+      if (message.store_id && user?.store_id && message.store_id !== user.store_id) {
+        return;
+      }
+      if (message.platform === 'facebook_marketplace' && message.ownerUserId && user?.id) {
+        if (message.ownerUserId !== user.id) return;
+      }
+
+      const isOwnMarketplaceMsg =
+        message.platform === 'facebook_marketplace' &&
+        Boolean(message.ownerUserId && user?.id && message.ownerUserId === user.id);
+
+      if (!isOwnMarketplaceMsg && user && user.role === 'user') {
         const allowedPlatforms = user.platforms || [];
         const allowedAccounts = user.accounts || [];
         const hasPlatformAccess = allowedPlatforms.length === 0 || allowedPlatforms.includes(message.platform);
@@ -1853,9 +1865,14 @@ function UnifiedInboxContent() {
             />
           ) : (
             (() => {
-              const activePage = connectedPages.find(p => p.page_id === activeConversation?.pageId);
-              const isOnline = activePage?.isOnline;
-              if (isOnline) {
+              const marketplacePages = connectedPages.filter(p => p.platform === 'facebook_marketplace');
+              const onlineMktPages = marketplacePages.filter(p => p.isOnline);
+              const activePage = activeConversation?.pageId
+                ? connectedPages.find(p => p.page_id === activeConversation.pageId)
+                : null;
+              const isOnline = activeConversation ? Boolean(activePage?.isOnline) : onlineMktPages.length > 0;
+
+              if (isOnline && activeConversation) {
                 return (
                   <MessageInput
                     onSend={handleSend}
@@ -1866,6 +1883,17 @@ function UnifiedInboxContent() {
                     chatInputRef={chatInputRef}
                   />
                 );
+              } else if (isOnline && !activeConversation) {
+                return (
+                  <div className="bg-emerald-50 dark:bg-emerald-950/20 border-t border-emerald-200 dark:border-emerald-800/40 p-3.5 text-center">
+                    <p className="text-sm font-bold text-emerald-700 dark:text-emerald-400">
+                      ● Marketplace Extension Online ({onlineMktPages.map(p => p.page_name).join(', ')})
+                    </p>
+                    <p className="text-xs text-emerald-600 dark:text-emerald-400/80 mt-0.5">
+                      Select a conversation on the left to reply directly from here.
+                    </p>
+                  </div>
+                );
               } else {
                 return (
                   <div className="bg-rose-50 dark:bg-rose-950/20 border-t border-rose-200 dark:border-rose-800/40 p-4 text-center">
@@ -1873,7 +1901,7 @@ function UnifiedInboxContent() {
                       Marketplace Profile is Offline
                     </p>
                     <p className="text-xs text-rose-500 dark:text-rose-400 mt-1">
-                      Please open Facebook Marketplace on your browser and verify that the Chrome Extension is logged in and Online.
+                      Please open Facebook Marketplace in Chrome and sign into the Chrome Extension using your same account ({user?.email || 'your account'}) so it shows Online.
                     </p>
                   </div>
                 );

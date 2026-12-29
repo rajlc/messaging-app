@@ -11,6 +11,7 @@ import { aiContextService } from './ai-context.service';
 import { JwtService } from '@nestjs/jwt';
 import { AiService } from './ai.service';
 import { ConversationTriageService } from './conversation-triage.service';
+import { PagesController } from './pages/pages.controller';
 import axios from 'axios';
 
 @Controller(['webhooks', 'api/webhooks'])
@@ -444,34 +445,239 @@ export class WebhooksController {
         return res.status(200).send('OK');
     }
 
+    /**
+     * Authenticate a Chrome Extension Marketplace request via JWT or API key and resolve user + store_id.
+     */
+    private async authenticateMarketplaceRequest(req: any): Promise<{
+        ok: boolean;
+        status?: number;
+        error?: string;
+        userId: string | null;
+        email: string | null;
+        role: string | null;
+        storeId: string | null;
+    }> {
+        const authHeader = req.headers['authorization'];
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+            return { ok: false, status: HttpStatus.UNAUTHORIZED, error: 'Unauthorized', userId: null, email: null, role: null, storeId: null };
+        }
+        const token = authHeader.split(' ')[1];
+        if (token === process.env.INVENTORY_APP_API_KEY) {
+            return { ok: true, userId: null, email: null, role: 'system', storeId: null };
+        }
+        try {
+            const secret = this.configService.get<string>('JWT_SECRET') || 'fallback_secret';
+            const decoded: any = this.jwtService.verify(token, { secret });
+            const userId = decoded?.sub || null;
+            const email = decoded?.email || null;
+            const role = decoded?.role || null;
+            let storeId: string | null = decoded?.store_id || null;
+
+            if (String(role || '').toLowerCase() === 'superadmin') {
+                return { ok: false, status: HttpStatus.FORBIDDEN, error: 'Superadmin cannot sync vendor marketplace data', userId, email, role, storeId };
+            }
+
+            if (!storeId && userId) {
+                try {
+                    const { data: userRow } = await supabaseService.getClient()
+                        .from('users')
+                        .select('store_id')
+                        .eq('id', userId)
+                        .maybeSingle();
+                    if (userRow?.store_id) storeId = userRow.store_id;
+                } catch {
+                    // ignore
+                }
+            }
+            return { ok: true, userId, email, role, storeId };
+        } catch (e: any) {
+            console.warn('JWT verification failed for marketplace webhook:', e.message);
+            return { ok: false, status: HttpStatus.UNAUTHORIZED, error: 'Unauthorized', userId: null, email: null, role: null, storeId: null };
+        }
+    }
+
+    /**
+     * Fallback lookup of product price in `marketplace_products` (by product_name or profile_data title)
+     * whenever Facebook hides the listing card price (e.g. "No longer available" or split DOM lines).
+     */
+    private async lookupMarketplaceProductPrice(productName?: string | null, storeId?: string | null): Promise<string | null> {
+        const clean = String(productName || '').trim();
+        if (!clean || clean.length < 3) return null;
+        try {
+            const client = supabaseService.getSupabaseClient();
+            let query = client
+                .from('marketplace_products')
+                .select('product_name, price, profile_data')
+                .limit(500);
+            if (storeId) {
+                query = query.or(`store_id.eq.${storeId},store_id.is.null`);
+            }
+            const { data: rows } = await query;
+            if (!Array.isArray(rows) || rows.length === 0) return null;
+
+            const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\u0900-\u097f]+/g, ' ').trim();
+            const targetNorm = norm(clean);
+            const targetWords = targetNorm.split(/\s+/).filter(w => w.length >= 2);
+            if (targetWords.length === 0) return null;
+
+            let bestScore = 0;
+            let bestPrice: number | null = null;
+
+            for (const row of rows) {
+                const titles: string[] = [];
+                let rowPrice: number | null = Number(row.price) > 0 ? Number(row.price) : null;
+                if (row.product_name) titles.push(String(row.product_name));
+                const pd = row.profile_data && typeof row.profile_data === 'object' ? row.profile_data : {};
+                for (const [k, v] of Object.entries(pd)) {
+                    if (k.startsWith('_') || !v || typeof v !== 'object') continue;
+                    const entry = v as any;
+                    if (entry.title) titles.push(String(entry.title));
+                    if (!rowPrice && Number(entry.price) > 0) rowPrice = Number(entry.price);
+                }
+                if (!rowPrice || titles.length === 0) continue;
+
+                for (const t of titles) {
+                    const tn = norm(t);
+                    if (!tn) continue;
+                    let score = 0;
+                    if (tn === targetNorm) score = 100;
+                    else if (tn.includes(targetNorm) || targetNorm.includes(tn)) score = 80;
+                    else {
+                        const tWords = new Set(tn.split(/\s+/).filter(w => w.length >= 2));
+                        let hits = 0;
+                        for (const w of targetWords) if (tWords.has(w)) hits++;
+                        const overlap = hits / Math.max(targetWords.length, 1);
+                        if (hits >= 2 && overlap >= 0.45) score = Math.round(overlap * 70);
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestPrice = rowPrice;
+                    }
+                }
+            }
+
+            if (bestScore >= 40 && bestPrice && bestPrice > 0) {
+                return `Rs. ${bestPrice}`;
+            }
+        } catch (err: any) {
+            console.warn('[Marketplace PriceLookup] Warning:', err?.message);
+        }
+        return null;
+    }
+
+    // Marketplace Thread History Sync (called by Chrome Extension on thread open or bulk sync — never triggers auto-reply)
+    @Post('marketplace/sync-thread')
+    async handleMarketplaceSyncThread(@Req() req: any, @Body() body: any, @Res() res: Response) {
+        const auth = await this.authenticateMarketplaceRequest(req);
+        if (!auth.ok) {
+            return res.status(auth.status || HttpStatus.UNAUTHORIZED).json({ error: auth.error });
+        }
+
+        const {
+            profileId,
+            profileName,
+            customerId,
+            customerName,
+            productName,
+            productPrice,
+            messages: threadMessages,
+        } = body || {};
+
+        if (!profileId || !customerId) {
+            return res.status(HttpStatus.BAD_REQUEST).json({ error: 'profileId and customerId are required' });
+        }
+
+        try {
+            PagesController.markProfileOnline(profileId, auth.storeId, auth.userId);
+            if (auth.userId) {
+                await supabaseService.setMarketplaceProfileOwner(auth.storeId, profileId, {
+                    userId: auth.userId,
+                    email: auth.email || undefined,
+                });
+            }
+            if (auth.storeId) {
+                await supabaseService.claimOrphanMarketplaceData(profileId, auth.storeId);
+            }
+
+            let page = await supabaseService.getPageByFacebookId(profileId, auth.storeId);
+            if (!page) {
+                page = await supabaseService.createPage({
+                    platform: 'facebook_marketplace',
+                    pageName: profileName || `Marketplace Account (${profileId})`,
+                    pageId: profileId,
+                    accessToken: 'none',
+                    storeId: auth.storeId || undefined,
+                });
+            }
+
+            const effectiveStoreId = auth.storeId || page?.store_id || undefined;
+            const resolvedPrice = productPrice || (await this.lookupMarketplaceProductPrice(productName, effectiveStoreId));
+
+            const conversation = await supabaseService.getOrCreateConversation({
+                customerId,
+                customerName: customerName || 'Customer',
+                platform: 'facebook_marketplace',
+                pageId: profileId,
+                pageName: page.page_name,
+                productName: productName || undefined,
+                productPrice: resolvedPrice || undefined,
+                storeId: effectiveStoreId,
+            });
+
+            const existingMsgs = await supabaseService.getLastMessages(conversation.id, 40);
+            const existingSigs = new Set(
+                (existingMsgs || []).map((m: any) => `${m.sender}:${String(m.text || '').trim().toLowerCase()}`)
+            );
+
+            let syncedCount = 0;
+            const incomingList = Array.isArray(threadMessages) ? threadMessages.slice(-15) : [];
+            for (const m of incomingList) {
+                const txt = String(m?.text || '').trim();
+                const sender: 'customer' | 'agent' = m?.sender === 'agent' ? 'agent' : 'customer';
+                if (!txt) continue;
+                const sig = `${sender}:${txt.toLowerCase()}`;
+                if (existingSigs.has(sig)) continue;
+                existingSigs.add(sig);
+
+                await supabaseService.saveMessage({
+                    conversationId: conversation.id,
+                    text: txt,
+                    sender,
+                    platform: 'facebook_marketplace',
+                    pageId: profileId,
+                    storeId: effectiveStoreId,
+                    metadata: { source: 'extension_history_sync', ...(m?.isAttachment ? { attachment: true } : {}) },
+                });
+                syncedCount++;
+            }
+
+            return res.status(HttpStatus.OK).json({
+                success: true,
+                conversationId: conversation.id,
+                syncedCount,
+                resolvedPrice: resolvedPrice || null,
+            });
+        } catch (err: any) {
+            console.error('[Marketplace SyncThread] Error:', err?.message);
+            return res.status(HttpStatus.INTERNAL_SERVER_ERROR).json({ error: err?.message || 'Sync failed' });
+        }
+    }
+
     // Marketplace Webhook receiver (called by Chrome Extension)
     @Post('marketplace')
     async handleMarketplaceWebhook(@Req() req: any, @Body() body: any, @Res() res: Response) {
         console.log('--- Incoming Marketplace Webhook ---');
         console.log(JSON.stringify(body, null, 2));
 
-        // 1. Authenticate Request
-        const authHeader = req.headers['authorization'];
-        let isAuthenticated = false;
-        if (authHeader && authHeader.startsWith('Bearer ')) {
-            const token = authHeader.split(' ')[1];
-            if (token === process.env.INVENTORY_APP_API_KEY) {
-                isAuthenticated = true;
-            } else {
-                try {
-                    const secret = this.configService.get<string>('JWT_SECRET') || 'fallback_secret';
-                    this.jwtService.verify(token, { secret });
-                    isAuthenticated = true;
-                } catch (e) {
-                    console.warn('JWT verification failed for marketplace webhook:', e.message);
-                }
-            }
-        }
-
-        if (!isAuthenticated) {
+        // 1. Authenticate Request & Resolve Logged-in User + Multivendor store_id
+        const auth = await this.authenticateMarketplaceRequest(req);
+        if (!auth.ok) {
             console.warn('Unauthorized attempt to POST to marketplace webhook');
-            return res.status(HttpStatus.UNAUTHORIZED).json({ error: 'Unauthorized' });
+            return res.status(auth.status || HttpStatus.UNAUTHORIZED).json({ error: auth.error });
         }
+        const authUserId = auth.userId;
+        const authUserEmail = auth.email;
+        const authStoreId = auth.storeId;
 
         const {
             profileId,
@@ -482,6 +688,7 @@ export class WebhooksController {
             messageTexts,
             productName,
             productPrice,
+            recentMessages,
         } = body;
 
         if (!profileId || !customerId || !messageText) {
@@ -489,19 +696,38 @@ export class WebhooksController {
         }
 
         try {
-            // 2. Auto-register Marketplace Profile/Page if it doesn't exist
-            let page = await supabaseService.getPageByFacebookId(profileId);
+            // Mark profile online & bind ownership to the logged-in user + store
+            PagesController.markProfileOnline(profileId, authStoreId, authUserId);
+            if (authUserId) {
+                await supabaseService.setMarketplaceProfileOwner(authStoreId, profileId, {
+                    userId: authUserId,
+                    email: authUserEmail || undefined,
+                });
+            }
+            if (authStoreId) {
+                await supabaseService.claimOrphanMarketplaceData(profileId, authStoreId);
+            }
+
+            // 2. Auto-register Marketplace Profile/Page strictly scoped to this vendor store
+            let page = await supabaseService.getPageByFacebookId(profileId, authStoreId);
             if (!page) {
-                console.log(`Auto-registering marketplace profile: ${profileName || profileId}`);
+                console.log(`Auto-registering marketplace profile: ${profileName || profileId} (store: ${authStoreId || 'global'})`);
                 page = await supabaseService.createPage({
                     platform: 'facebook_marketplace',
                     pageName: profileName || `Marketplace Account (${profileId})`,
                     pageId: profileId,
-                    accessToken: 'none'
+                    accessToken: 'none',
+                    storeId: authStoreId || undefined,
                 });
             }
 
-            // 3. Get or Create Conversation
+            const effectiveStoreId = authStoreId || page?.store_id || undefined;
+            const resolvedProductPrice =
+                productPrice ||
+                (await this.lookupMarketplaceProductPrice(productName, effectiveStoreId)) ||
+                undefined;
+
+            // 3. Get or Create Conversation scoped to this vendor store
             const conversation = await supabaseService.getOrCreateConversation({
                 customerId: customerId,
                 customerName: customerName,
@@ -509,14 +735,46 @@ export class WebhooksController {
                 pageId: profileId,
                 pageName: page.page_name,
                 productName: productName,
-                productPrice: productPrice,
+                productPrice: resolvedProductPrice,
+                storeId: effectiveStoreId,
             });
 
-            // 4. IN-MEMORY DUPLICATE GUARD — checked BEFORE saving to DB.
-            // This is the primary protection against the extension firing the webhook
-            // 2-3 times for the same customer message within milliseconds.
-            // It uses a static Map so no DB query is needed and there is zero replication lag.
-            const replyCacheKey = WebhooksController.buildReplyCacheKey(profileId, customerId, messageText);
+            // Sync prior thread context messages (if sent by extension) before processing the new message
+            if (Array.isArray(recentMessages) && recentMessages.length > 0) {
+                try {
+                    const existingHistory = await supabaseService.getLastMessages(conversation.id, 30);
+                    const existingSigs = new Set(
+                        (existingHistory || []).map((m: any) => `${m.sender}:${String(m.text || '').trim().toLowerCase()}`)
+                    );
+                    const currentSig = `customer:${String(messageText || '').trim().toLowerCase()}`;
+                    for (const rm of recentMessages.slice(-10)) {
+                        const rText = String(rm?.text || '').trim();
+                        const rSender: 'customer' | 'agent' = rm?.sender === 'agent' ? 'agent' : 'customer';
+                        if (!rText) continue;
+                        const sig = `${rSender}:${rText.toLowerCase()}`;
+                        if (sig === currentSig || existingSigs.has(sig)) continue;
+                        existingSigs.add(sig);
+                        await supabaseService.saveMessage({
+                            conversationId: conversation.id,
+                            text: rText,
+                            sender: rSender,
+                            platform: 'facebook_marketplace',
+                            pageId: profileId,
+                            storeId: effectiveStoreId,
+                            metadata: { source: 'extension_context_sync' },
+                        });
+                    }
+                } catch (ctxErr: any) {
+                    console.warn('[Marketplace Context Sync] Warning:', ctxErr?.message);
+                }
+            }
+
+            // 4. IN-MEMORY DUPLICATE GUARD — scoped by store + profile + customer + text
+            const replyCacheKey = WebhooksController.buildReplyCacheKey(
+                `${effectiveStoreId || 'global'}:${profileId}`,
+                customerId,
+                messageText
+            );
             const lastRepliedAt = WebhooksController.replyCache.get(replyCacheKey) || 0;
             const nowMs = Date.now();
             if ((nowMs - lastRepliedAt) < WebhooksController.REPLY_CACHE_TTL_MS) {
@@ -556,16 +814,17 @@ export class WebhooksController {
                 console.error('[Marketplace Guard] Error checking for duplicate message:', dbErr.message);
             }
 
-            // 5. Save Customer Message to DB (always, so it appears in chat history)
+            // 5. Save Customer Message to DB (always, scoped to vendor store)
             const savedMessage = await supabaseService.saveMessage({
                 conversationId: conversation.id,
                 text: messageText,
                 sender: 'customer',
                 platform: 'facebook_marketplace',
                 pageId: profileId,
+                storeId: effectiveStoreId,
             });
 
-            // 6. Broadcast Customer Message to Frontend (always)
+            // 6. Broadcast Customer Message to Frontend (strictly to vendor store room + owner metadata)
             this.messagingGateway.broadcastIncomingMessage('facebook_marketplace', {
                 ...savedMessage,
                 sender: 'customer',
@@ -573,16 +832,19 @@ export class WebhooksController {
                 senderId: customerId,
                 recipientId: profileId,
                 pageId: profileId,
+                pageName: page.page_name,
                 conversationId: conversation.id,
                 customerName: customerName,
                 productName: conversation.product_name,
                 productPrice: conversation.product_price,
-            });
+                ownerUserId: authUserId,
+                store_id: effectiveStoreId,
+            }, effectiveStoreId);
 
-            // Trigger triage analysis asynchronously
+            // Trigger triage analysis asynchronously (scoped to store room)
             this.conversationTriageService.analyzeConversation(conversation.id)
                 .then(triage => {
-                    this.messagingGateway.server.emit('conversationTriageUpdated', {
+                    this.messagingGateway.emitToStore(effectiveStoreId, 'conversationTriageUpdated', {
                         conversationId: conversation.id,
                         triage
                     });
@@ -591,14 +853,14 @@ export class WebhooksController {
                     console.warn(`[Triage] Async analysis error for conv ${conversation.id}:`, err.message);
                 });
 
-            // 7. Check templates (Auto-Reply Rules)
+            // 7. Check templates (Auto-Reply Rules scoped to vendor store)
             const textsArray: string[] = (Array.isArray(messageTexts) && messageTexts.length > 0)
                 ? messageTexts
                 : [messageText];
 
             const matchedReplies: string[] = [];
             for (const text of textsArray) {
-                const rule = await this.autoReplyService.findMatchingRule(profileId, text);
+                const rule = await this.autoReplyService.findMatchingRule(profileId, text, effectiveStoreId);
                 if (rule && rule.reply_text) {
                     const cleanReply = rule.reply_text.trim();
                     if (!matchedReplies.includes(cleanReply)) {
@@ -610,52 +872,71 @@ export class WebhooksController {
             if (matchedReplies.length > 0) {
                 let combinedReply = matchedReplies.join('\n\n');
 
-                // Dynamic templating replacement for Product Name and Price
+                // Dynamic templating replacement for Product Name and Price (with DB price fallback!)
                 const replName = productName || conversation.product_name || '';
-                const replPrice = productPrice || conversation.product_price || '';
+                let replPrice = resolvedProductPrice || conversation.product_price || '';
+                if (!replPrice && replName) {
+                    replPrice = (await this.lookupMarketplaceProductPrice(replName, effectiveStoreId)) || '';
+                }
 
-                combinedReply = combinedReply
-                    .replace(/\{\{\s*Product\s*Name\s*\}\}/gi, replName)
-                    .replace(/\{\{\s*Price\s*\}\}/gi, replPrice);
+                // Strip redundant "Rs." / "NPR" prefix if the template already writes "Rs {{Price}}" or "Rs. {{Price}}"
+                const numericPriceOnly = replPrice.replace(/^(?:NPR|Rs\.?|रु\.?)\s*/i, '').trim();
+                const templateNeedsPrice = /\{\{\s*Price\s*\}\}/i.test(combinedReply);
 
-                console.log(`[Marketplace Template] Match found for ${JSON.stringify(textsArray)}: "${combinedReply}"`);
+                if (templateNeedsPrice && !numericPriceOnly) {
+                    // NEVER send a broken "को Price Rs  हो" reply! Skip template so AI / human handles it cleanly.
+                    console.warn(`[Marketplace Template] Skipping price template because price is unknown for "${replName}". Falling through to AI.`);
+                } else {
+                    const hasCurrencyBeforeToken = /(?:Rs\.?|NPR|रु\.?)\s*\{\{\s*Price\s*\}\}/i.test(combinedReply);
+                    combinedReply = combinedReply
+                        .replace(/\{\{\s*Product\s*Name\s*\}\}/gi, replName)
+                        .replace(/\{\{\s*Price\s*\}\}/gi, hasCurrencyBeforeToken ? numericPriceOnly : replPrice)
+                        .replace(/\s{2,}/g, ' ')
+                        .trim();
 
-                // LOCK the cache key RIGHT NOW before any async operation.
-                // This ensures concurrent duplicate requests see the lock immediately.
-                WebhooksController.replyCache.set(replyCacheKey, Date.now());
-                console.log(`[Marketplace Guard] 🔒 Cache key locked for customer ${customerId}: "${messageText.substring(0, 50)}"`);
+                    console.log(`[Marketplace Template] Match found for ${JSON.stringify(textsArray)}: "${combinedReply}"`);
 
-                // Save Agent Reply
-                await supabaseService.saveMessage({
-                    conversationId: conversation.id,
-                    text: combinedReply,
-                    sender: 'agent',
-                    platform: 'facebook_marketplace',
-                    pageId: profileId,
-                });
+                    // LOCK the cache key RIGHT NOW before any async operation.
+                    // This ensures concurrent duplicate requests see the lock immediately.
+                    WebhooksController.replyCache.set(replyCacheKey, Date.now());
+                    console.log(`[Marketplace Guard] 🔒 Cache key locked for customer ${customerId}: "${messageText.substring(0, 50)}"`);
 
-                // Broadcast Agent Reply
-                this.messagingGateway.broadcastIncomingMessage('facebook_marketplace', {
-                    text: combinedReply,
-                    senderId: profileId,
-                    recipientId: customerId,
-                    pageId: profileId,
-                    conversationId: conversation.id,
-                    timestamp: Date.now(),
-                    isOwnMessage: true,
-                    customerName: customerName,
-                    productName: conversation.product_name,
-                    productPrice: conversation.product_price,
-                });
+                    // Save Agent Reply (scoped to vendor store)
+                    await supabaseService.saveMessage({
+                        conversationId: conversation.id,
+                        text: combinedReply,
+                        sender: 'agent',
+                        platform: 'facebook_marketplace',
+                        pageId: profileId,
+                        storeId: effectiveStoreId,
+                    });
 
-                return res.status(HttpStatus.OK).json({ replyText: combinedReply });
+                    // Broadcast Agent Reply (scoped to vendor store)
+                    this.messagingGateway.broadcastIncomingMessage('facebook_marketplace', {
+                        text: combinedReply,
+                        senderId: profileId,
+                        recipientId: customerId,
+                        pageId: profileId,
+                        pageName: page.page_name,
+                        conversationId: conversation.id,
+                        timestamp: Date.now(),
+                        isOwnMessage: true,
+                        customerName: customerName,
+                        productName: conversation.product_name,
+                        productPrice: conversation.product_price,
+                        ownerUserId: authUserId,
+                        store_id: effectiveStoreId,
+                    }, effectiveStoreId);
+
+                    return res.status(HttpStatus.OK).json({ replyText: combinedReply });
+                }
             }
 
             // 7. Check Cut-off Messages
             let cutoffMessages = page?.cutoff_messages;
             if (!cutoffMessages && profileId !== 'facebook_marketplace') {
                 try {
-                    const genericPage = await supabaseService.getPageByFacebookId('facebook_marketplace');
+                    const genericPage = await supabaseService.getPageByFacebookId('facebook_marketplace', effectiveStoreId);
                     cutoffMessages = genericPage?.cutoff_messages;
                 } catch (err) {
                     console.error('Failed to load fallback cutoff messages:', err.message);
@@ -670,15 +951,15 @@ export class WebhooksController {
                 }
             }
 
-            // 8. Check AI Setting & Respond
-            const isAiMarketplaceEnabled = await this.settingsService.getSetting('is_ai_marketplace_enabled');
+            // 8. Check AI Setting & Respond (scoped to vendor store)
+            const isAiMarketplaceEnabled = await this.settingsService.getSetting('is_ai_marketplace_enabled', effectiveStoreId);
             
             let isAiEnabled = page?.is_ai_enabled;
             let customPrompt = page?.custom_prompt;
 
             if (profileId !== 'facebook_marketplace') {
                 try {
-                    const genericPage = await supabaseService.getPageByFacebookId('facebook_marketplace');
+                    const genericPage = await supabaseService.getPageByFacebookId('facebook_marketplace', effectiveStoreId);
                     if (genericPage) {
                         if (isAiEnabled === undefined || isAiEnabled === null || !page) {
                             isAiEnabled = genericPage.is_ai_enabled;
@@ -785,33 +1066,37 @@ export class WebhooksController {
                 });
 
                 if (replyText) {
-                    // Save Agent Reply
+                    // Save Agent Reply (scoped to vendor store)
                     await supabaseService.saveMessage({
                         conversationId: conversation.id,
                         text: replyText,
                         sender: 'agent',
                         platform: 'facebook_marketplace',
                         pageId: profileId,
+                        storeId: effectiveStoreId,
                     });
 
-                    // Broadcast Agent Reply
+                    // Broadcast Agent Reply (scoped to vendor store)
                     this.messagingGateway.broadcastIncomingMessage('facebook_marketplace', {
                         text: replyText,
                         senderId: profileId,
                         recipientId: customerId,
                         pageId: profileId,
+                        pageName: page.page_name,
                         conversationId: conversation.id,
                         timestamp: Date.now(),
                         isOwnMessage: true,
                         customerName: customerName,
                         productName: conversation.product_name,
                         productPrice: conversation.product_price,
-                    });
+                        ownerUserId: authUserId,
+                        store_id: effectiveStoreId,
+                    }, effectiveStoreId);
 
-                    // Trigger triage analysis asynchronously
+                    // Trigger triage analysis asynchronously (scoped to store)
                     this.conversationTriageService.analyzeConversation(conversation.id)
                         .then(triage => {
-                            this.messagingGateway.server.emit('conversationTriageUpdated', {
+                            this.messagingGateway.emitToStore(effectiveStoreId, 'conversationTriageUpdated', {
                                 conversationId: conversation.id,
                                 triage
                             });

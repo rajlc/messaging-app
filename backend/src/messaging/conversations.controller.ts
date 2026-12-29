@@ -143,11 +143,12 @@ export class ConversationsController {
     }
 
     /**
-     * Sync/Update customer name for a conversation
+     * Sync/Update customer name for a conversation (scoped to user's store)
      */
-    @UseGuards(AuthGuard('jwt'))
+    @UseGuards(AuthGuard('jwt'), StoreUserGuard)
     @Post('sync-name')
     async syncCustomerName(
+        @Request() req,
         @Body() body: { customerId: string; customerName: string },
     ) {
         const { customerId, customerName } = body;
@@ -155,12 +156,20 @@ export class ConversationsController {
             return { success: false, error: 'Invalid customer name or ID' };
         }
 
+        const storeId = req.user?.store_id;
+
         try {
-            const { data: conv, error: fetchError } = await supabaseService.getClient()
+            let fetchQuery = supabaseService.getClient()
                 .from('conversations')
                 .select('id, customer_name')
-                .eq('customer_id', customerId)
-                .single();
+                .eq('customer_id', customerId);
+            if (storeId) {
+                fetchQuery = fetchQuery.eq('store_id', storeId);
+            }
+            const { data: conv, error: fetchError } = await fetchQuery
+                .order('last_message_at', { ascending: false })
+                .limit(1)
+                .maybeSingle();
 
             if (fetchError || !conv) {
                 return { success: false, error: 'Conversation not found' };
@@ -181,10 +190,10 @@ export class ConversationsController {
                 return { success: false, error: updateError.message };
             }
 
-            console.log(`[Supabase] Synced customer name: ${customerId} -> "${customerName}"`);
+            console.log(`[Supabase] Synced customer name: ${customerId} -> "${customerName}" (store: ${storeId || 'global'})`);
 
-            // Broadcast the update to frontend clients
-            this.messagingGateway.server.emit('conversationNameUpdated', {
+            // Broadcast the update only to this vendor's store room
+            this.messagingGateway.emitToStore(storeId, 'conversationNameUpdated', {
                 conversationId: conv.id,
                 customerId: customerId,
                 customerName: customerName,

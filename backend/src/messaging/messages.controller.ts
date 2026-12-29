@@ -114,7 +114,7 @@ export class MessagesController {
 
             if (body.platform === 'facebook_marketplace') {
                 if (body.pageId) {
-                    const isOnline = PagesController.isProfileOnline(body.pageId);
+                    const isOnline = PagesController.isProfileOnline(body.pageId, req.user?.store_id);
                     if (!isOnline) {
                         throw new Error('Marketplace Profile is offline. Please make sure the Chrome extension is open and running.');
                     }
@@ -165,25 +165,24 @@ export class MessagesController {
             });
 
             if (body.platform === 'facebook_marketplace' && body.pageId) {
-                const queue = PagesController.pendingMarketplaceSends.get(body.pageId) || [];
-                queue.push({
+                PagesController.enqueuePendingSend(req.user?.store_id, body.pageId, {
                     recipientId: actualRecipientId,
                     text: body.text,
                     messageId: savedMessage.id
                 });
-                PagesController.pendingMarketplaceSends.set(body.pageId, queue);
-                console.log(`[Queue] Added message to send queue for page ${body.pageId}: ${body.text}`);
+                console.log(`[Queue] Added message to send queue for store ${req.user?.store_id || 'global'} / page ${body.pageId}: ${body.text}`);
             }
 
-            // 4. Broadcast to frontend via Socket.io
+            // 4. Broadcast to frontend via Socket.io (strictly scoped to vendor store)
             this.messagingGateway.broadcastIncomingMessage(body.platform, {
                 ...savedMessage,
                 isOwnMessage: true,
                 senderId: body.pageId || 'agent', // Page ID is the sender for outgoing
                 recipientId: actualRecipientId,
                 conversationId: conversation.id,
+                ownerUserId: body.platform === 'facebook_marketplace' ? req.user?.id : undefined,
                 tempId: body.tempId, // Include tempId for frontend deduplication
-            });
+            }, req.user?.store_id);
 
             return {
                 success: true,

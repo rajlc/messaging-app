@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FB Marketplace Assistant",
-  "version": "1.0",
-  "description": "Auto-replies and order manager for Facebook Marketplace personal profiles.",
+  "version": "2.1",
+  "description": "Multivendor auto-replies, live sync, and order manager for Facebook Marketplace personal profiles.",
   "permissions": [
     "storage",
     "activeTab"
@@ -10,8 +10,9 @@
   "host_permissions": [
     "https://*.facebook.com/*",
     "https://*.messenger.com/*",
-    "http://localhost:3002/*",
-    "http://127.0.0.1:3002/*"
+    "https://*/*",
+    "http://localhost:*/*",
+    "http://127.0.0.1:*/*"
   ],
   "background": {
     "service_worker": "background.js"

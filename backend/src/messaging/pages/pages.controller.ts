@@ -12,11 +12,32 @@ export class PagesController {
 
     @Get()
     async getPages(@Request() req) {
-        const pages = await supabaseService.getPages(req.user?.store_id);
-        return pages.map(p => ({
-            ...p,
-            isOnline: PagesController.isProfileOnline(p.page_id)
-        }));
+        const storeId = req.user?.store_id;
+        const userId = req.user?.id;
+        const isAdmin = String(req.user?.role || '').toLowerCase() === 'admin';
+        const [pages, mktOwnersMap] = await Promise.all([
+            supabaseService.getPages(storeId),
+            supabaseService.getMarketplaceProfileOwnersMap(storeId),
+        ]);
+
+        // For facebook_marketplace profiles, show each logged-in user their own extension profile(s)
+        // (and allow store admins to still see legacy unowned marketplace profiles until claimed).
+        const visiblePages = pages.filter(p => {
+            if (p.platform !== 'facebook_marketplace' || !userId) return true;
+            const owner = mktOwnersMap.get(String(p.page_id));
+            if (!owner) return isAdmin;
+            return owner.userId === userId;
+        });
+
+        return visiblePages.map(p => {
+            const owner = p.platform === 'facebook_marketplace' ? mktOwnersMap.get(String(p.page_id)) : undefined;
+            return {
+                ...p,
+                isOnline: PagesController.isProfileOnline(p.page_id, storeId),
+                ownerUserId: owner?.userId || null,
+                ownerEmail: owner?.email || null,
+            };
+        });
     }
 
     @Post()
@@ -82,6 +103,10 @@ export class PagesController {
             pageName = `${platform.charAt(0).toUpperCase() + platform.slice(1)} Account (${cleanPageId})`;
         }
 
+        if (platform === 'facebook_marketplace' && req.user?.store_id) {
+            await supabaseService.claimOrphanMarketplaceData(cleanPageId, req.user.store_id);
+        }
+
         const page = await supabaseService.createPage({
             platform: platform,
             pageName: pageName,
@@ -89,6 +114,16 @@ export class PagesController {
             accessToken: cleanAccessToken || 'none',
             storeId: req.user?.store_id,
         });
+
+        if (platform === 'facebook_marketplace') {
+            if (req.user?.id) {
+                await supabaseService.setMarketplaceProfileOwner(req.user?.store_id, cleanPageId, {
+                    userId: req.user.id,
+                    email: req.user.email,
+                });
+            }
+            PagesController.markProfileOnline(cleanPageId, req.user?.store_id, req.user?.id);
+        }
 
         return page;
     }
@@ -114,37 +149,98 @@ export class PagesController {
         return await supabaseService.updatePage(id, body, req.user?.store_id);
     }
 
-    // In-memory cache for online marketplace profiles (profileId -> lastActiveTimestamp)
-    public static onlineMarketplaceProfiles = new Map<string, number>();
+    // In-memory cache for online marketplace profiles scoped by storeId:pageId
+    public static onlineMarketplaceProfiles = new Map<string, { lastActive: number; userId?: string | null }>();
     public static pendingMarketplaceSends = new Map<string, Array<{ recipientId: string; text: string; messageId: string }>>();
 
-    public static isProfileOnline(profileId: string): boolean {
-        const lastActive = this.onlineMarketplaceProfiles.get(profileId);
-        if (!lastActive) return false;
-        // Consider online if active within last 25 seconds
-        return (Date.now() - lastActive) < 25000;
+    public static buildProfileScopeKey(pageId: string, storeId?: string | null): string {
+        return `${storeId || 'global'}:${String(pageId || '').trim()}`;
+    }
+
+    public static markProfileOnline(pageId: string, storeId?: string | null, userId?: string | null): void {
+        if (!pageId) return;
+        const key = PagesController.buildProfileScopeKey(pageId, storeId);
+        PagesController.onlineMarketplaceProfiles.set(key, { lastActive: Date.now(), userId: userId || null });
+    }
+
+    public static isProfileOnline(profileId: string, storeId?: string | null): boolean {
+        if (!profileId) return false;
+        const key = PagesController.buildProfileScopeKey(profileId, storeId);
+        const entry = PagesController.onlineMarketplaceProfiles.get(key);
+        if (!entry) return false;
+        // Consider online if active within last 45 seconds (accommodates background Chrome timer throttling)
+        return (Date.now() - entry.lastActive) < 45000;
+    }
+
+    public static enqueuePendingSend(
+        storeId: string | null | undefined,
+        pageId: string,
+        item: { recipientId: string; text: string; messageId: string }
+    ): void {
+        const key = PagesController.buildProfileScopeKey(pageId, storeId);
+        const queue = PagesController.pendingMarketplaceSends.get(key) || [];
+        queue.push(item);
+        PagesController.pendingMarketplaceSends.set(key, queue);
     }
 
     @Post('heartbeat')
-    async registerHeartbeat(@Body() body: { pageId: string; platform: string }) {
+    async registerHeartbeat(@Request() req, @Body() body: { pageId: string; platform: string; pageName?: string }) {
         if (body.pageId && body.platform === 'facebook_marketplace') {
-            PagesController.onlineMarketplaceProfiles.set(body.pageId, Date.now());
-            return { success: true, status: 'acknowledged' };
+            const storeId = req.user?.store_id;
+            const userId = req.user?.id;
+            const cleanPageId = String(body.pageId).trim();
+
+            PagesController.markProfileOnline(cleanPageId, storeId, userId);
+
+            if (userId) {
+                await supabaseService.setMarketplaceProfileOwner(storeId, cleanPageId, {
+                    userId,
+                    email: req.user?.email,
+                });
+            }
+
+            // Ensure page exists for this store (and claim any legacy orphan rows once)
+            try {
+                const existing = await supabaseService.getPageByFacebookId(cleanPageId, storeId);
+                if (!existing) {
+                    if (storeId) {
+                        await supabaseService.claimOrphanMarketplaceData(cleanPageId, storeId);
+                    }
+                    await supabaseService.createPage({
+                        platform: 'facebook_marketplace',
+                        pageName: body.pageName || `Marketplace Profile (${cleanPageId})`,
+                        pageId: cleanPageId,
+                        accessToken: 'none',
+                        storeId,
+                    });
+                }
+            } catch (err: any) {
+                console.warn('[Heartbeat] Auto-register page warning:', err?.message);
+            }
+
+            return {
+                success: true,
+                status: 'acknowledged',
+                store_id: storeId || null,
+                user_id: userId || null,
+                pageId: cleanPageId,
+            };
         }
         return { success: false, error: 'Invalid profile or platform' };
     }
 
     @Get('pending-messages/:pageId')
-    getPendingMessages(@Param('pageId') pageId: string) {
-        const queue = PagesController.pendingMarketplaceSends.get(pageId) || [];
-        return queue;
+    getPendingMessages(@Request() req, @Param('pageId') pageId: string) {
+        const key = PagesController.buildProfileScopeKey(pageId, req.user?.store_id);
+        return PagesController.pendingMarketplaceSends.get(key) || [];
     }
 
     @Post('pending-messages/sent')
-    markMessageSent(@Body() body: { pageId: string; messageId: string }) {
-        const queue = PagesController.pendingMarketplaceSends.get(body.pageId) || [];
+    markMessageSent(@Request() req, @Body() body: { pageId: string; messageId: string }) {
+        const key = PagesController.buildProfileScopeKey(body.pageId, req.user?.store_id);
+        const queue = PagesController.pendingMarketplaceSends.get(key) || [];
         const filtered = queue.filter(m => m.messageId !== body.messageId);
-        PagesController.pendingMarketplaceSends.set(body.pageId, filtered);
+        PagesController.pendingMarketplaceSends.set(key, filtered);
         return { success: true };
     }
 }

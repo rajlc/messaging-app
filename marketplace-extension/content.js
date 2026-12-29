@@ -16,42 +16,23 @@ function safeTimeout(callback, delay) {
   if (!isExtensionContextValid()) {
     return setTimeout(callback, delay);
   }
-  // If focused and visible, standard setTimeout is immediate
-  if (!document.hidden && document.hasFocus()) {
+  if (!document.hidden) {
     return setTimeout(callback, delay);
   }
 
   const id = nextTimeoutId++;
-  let fired = false;
-
-  const wrappedCallback = () => {
-    if (fired) return;
-    fired = true;
-    activeTimeouts.delete(id);
-    callback();
-  };
-
-  activeTimeouts.set(id, wrappedCallback);
-
+  activeTimeouts.set(id, callback);
   try {
     chrome.runtime.sendMessage({
       type: 'scheduleTimeout',
-      delay: delay || 0,
+      delay: delay,
       timeoutId: id
     });
   } catch (err) {
     activeTimeouts.delete(id);
     return setTimeout(callback, delay);
   }
-
-  // Backup timer in case background message has delay
-  setTimeout(wrappedCallback, (delay || 0) + 2000);
-
   return id;
-}
-
-function safeSleep(delay) {
-  return new Promise(resolve => safeTimeout(resolve, delay));
 }
 
 function safeClearTimeout(id) {
@@ -79,11 +60,17 @@ try {
   console.warn('[Marketplace Assistant] Failed to add timeout listener, context likely invalidated.');
 }
 
-let backendUrl = 'http://127.0.0.1:3002/';
+function normalizeBackendUrl(raw) {
+  return String(raw || '').trim().replace(/\/+$/, '');
+}
+
+let backendUrl = 'http://localhost:3002';
 let token = null;
 let chromeProfileTag = 'Profile-1';
 let activeProfileName = 'Marketplace Profile';
-let activeProfileId = 'marketplace-profile-1';
+let customFbProfileName = '';
+let activeProfileId = '';
+let lastRegisteredProfileKey = '';
 let lastHeartbeatTime = 0;
 let user = null;
 let monitorNewChatsEnabled = false;
@@ -96,6 +83,121 @@ let lastActiveThreadId = '';
 let activeProcessingMessageKey = '';
 let activeProcessingMessageSignature = '';
 let syncedCustomerNames = new Map();
+
+// ─── Phase 1 & 2 Settings, Guards, Takeover Pause, Sync & Quick Replies ───
+let skipBuyingChats = true;
+let includeWaitingChats = true;
+let skipRemovedListings = true;
+let autoSyncThreads = true;
+let replyDelayMode = 'natural'; // 'instant' | 'fast' | 'natural'
+let isComposerBusy = false; // Shared mutex across Auto-Reply, Quick Reply, and Pending Webapp Sends
+let isBulkSyncRunning = false;
+let sidebarScrollSteps = 0;
+const pausedThreads = new Map(); // threadId -> resumeTimestampMs (30 min human-takeover pause)
+const syncedThreadsAt = new Map(); // threadId -> lastSyncMs
+const customerOrdersCache = new Map(); // customerId -> { orders, at }
+let quickReplyTemplates = [];
+let quickRepliesLoaded = false;
+
+function isThreadPaused(threadId) {
+  if (!threadId) return false;
+  const until = pausedThreads.get(threadId);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    pausedThreads.delete(threadId);
+    return false;
+  }
+  return true;
+}
+
+function getThreadPauseRemainingMin(threadId) {
+  const until = pausedThreads.get(threadId);
+  if (!until || Date.now() >= until) return 0;
+  return Math.max(1, Math.ceil((until - Date.now()) / 60000));
+}
+
+function pauseThreadForHuman(threadId, minutes = 30, reason = 'Manual reply detected') {
+  if (!threadId || threadId === 'customer-id') return;
+  const until = Date.now() + minutes * 60 * 1000;
+  const wasPaused = isThreadPaused(threadId);
+  pausedThreads.set(threadId, until);
+  if (!wasPaused) {
+    logToUI(`⏸ Auto-Reply paused ${minutes}m for thread ${threadId} (${reason}).`);
+  }
+  updatePauseUI();
+}
+
+function resumeThread(threadId) {
+  if (!threadId) return;
+  pausedThreads.delete(threadId);
+  logToUI(`▶ Auto-Reply resumed for thread ${threadId}.`);
+  updatePauseUI();
+}
+
+function updatePauseUI() {
+  const btn = document.getElementById('sb-btn-pause-thread');
+  if (!btn) return;
+  const { id: tid } = getCustomerDetails();
+  if (!tid || tid === 'customer-id') {
+    btn.style.display = 'none';
+    return;
+  }
+  btn.style.display = '';
+  if (isThreadPaused(tid)) {
+    const mins = getThreadPauseRemainingMin(tid);
+    btn.textContent = `⏸ AI Paused (${mins}m) — Resume`;
+    btn.style.backgroundColor = '#f59e0b';
+    btn.style.color = '#0f172a';
+  } else {
+    btn.textContent = '⏸ Pause AI on This Chat (30m)';
+    btn.style.backgroundColor = '#334155';
+    btn.style.color = '#f8fafc';
+  }
+}
+
+// Persistent dedup storage helpers (survives page reload, pruned to 250 entries / 24h)
+let persistentProcessedLoaded = false;
+function loadPersistentProcessedSignatures() {
+  if (persistentProcessedLoaded || !isExtensionContextValid()) return;
+  persistentProcessedLoaded = true;
+  try {
+    chrome.storage.local.get(['mktProcessedMessages'], (d) => {
+      const saved = d?.mktProcessedMessages;
+      if (saved && typeof saved === 'object') {
+        const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+        for (const [k, ts] of Object.entries(saved)) {
+          if (typeof ts === 'number' && ts > cutoff) {
+            processedMessageSignatures.set(k, ts);
+          }
+        }
+      }
+    });
+  } catch { /* ignore */ }
+}
+
+function savePersistentProcessedSignature(key, ts) {
+  processedMessageSignatures.set(key, ts);
+  if (!isExtensionContextValid()) return;
+  try {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    const entries = Array.from(processedMessageSignatures.entries())
+      .filter(([, t]) => t > cutoff)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 250);
+    const obj = Object.fromEntries(entries);
+    chrome.storage.local.set({ mktProcessedMessages: obj });
+  } catch { /* ignore */ }
+}
+
+function removePersistentProcessedSignature(key) {
+  if (!key) return;
+  processedMessageSignatures.delete(key);
+  if (!isExtensionContextValid()) return;
+  try {
+    const obj = Object.fromEntries(Array.from(processedMessageSignatures.entries()).slice(-250));
+    chrome.storage.local.set({ mktProcessedMessages: obj });
+  } catch { /* ignore */ }
+}
 // Fetch proxy helper using extension message passing to bypass Facebook page CSP
 async function fetchProxy(url, options = {}) {
   if (!isExtensionContextValid()) {
@@ -224,7 +326,7 @@ function logToUI(msg) {
   }
 }
 
-// Track active user typing
+// Track active user typing + Human Takeover auto-pause when user manually sends a reply
 document.addEventListener('keydown', (e) => {
   const activeElement = document.activeElement;
   const isInput = activeElement && (
@@ -233,8 +335,18 @@ document.addEventListener('keydown', (e) => {
     activeElement.tagName === 'TEXTAREA' ||
     activeElement.tagName === 'INPUT'
   );
-  if (isInput) {
+  if (isInput && !activeElement.closest('#mkt-sidebar') && !activeElement.closest('#mkt-order-panel')) {
     lastUserTypeTime = Date.now();
+    // If human manually presses Enter (not Shift+Enter) to send a message while bot isn't sending
+    if (e.key === 'Enter' && !e.shiftKey && !isComposerBusy && !typingOrScheduledKey) {
+      const txt = (activeElement.textContent || activeElement.value || '').trim();
+      if (txt.length > 0) {
+        const { id: tid } = getCustomerDetails();
+        if (tid && tid !== 'customer-id') {
+          pauseThreadForHuman(tid, 30, 'You replied manually');
+        }
+      }
+    }
   }
 });
 
@@ -541,11 +653,24 @@ function renderSidebar() {
   const sidebar = document.getElementById('mkt-sidebar');
   if (!sidebar) return;
 
-  chrome.storage.local.get(['backendUrl', 'token', 'chromeProfile', 'user', 'autoReplyDisabled', 'monitorNewChatsEnabled', 'backgroundRunningEnabled'], (data) => {
-    backendUrl = data.backendUrl || 'http://localhost:3002';
+  chrome.storage.local.get([
+    'backendUrl', 'token', 'chromeProfile', 'user',
+    'autoReplyDisabled', 'monitorNewChatsEnabled', 'backgroundRunningEnabled',
+    'skipBuyingChats', 'includeWaitingChats', 'skipRemovedListings',
+    'autoSyncThreads', 'replyDelayMode', 'customFbProfileName'
+  ], (data) => {
+    backendUrl = normalizeBackendUrl(data.backendUrl) || 'http://localhost:3002';
     token = data.token || null;
     chromeProfileTag = data.chromeProfile || 'Profile-1';
     user = data.user || null;
+    skipBuyingChats = data.skipBuyingChats !== false;
+    includeWaitingChats = data.includeWaitingChats !== false;
+    skipRemovedListings = data.skipRemovedListings !== false;
+    autoSyncThreads = data.autoSyncThreads !== false;
+    replyDelayMode = data.replyDelayMode || 'natural';
+    customFbProfileName = data.customFbProfileName || '';
+    if (customFbProfileName) activeProfileName = customFbProfileName;
+
     const isAutoReplyDisabled = !!data.autoReplyDisabled;
     const isMonitorNewChatsActive = !!data.monitorNewChatsEnabled;
     monitorNewChatsEnabled = isMonitorNewChatsActive;
@@ -572,9 +697,7 @@ function renderSidebar() {
 
           <div class="mkt-form-group">
             <label class="mkt-sb-label">Chrome Profile Tag</label>
-            <select id="sb-profile" class="mkt-sb-input" style="cursor:pointer; background:#1e293b; color:#f8fafc; border:1px solid #334155; border-radius:6px; padding:6px 8px; width:100%;">
-              <option value="${chromeProfileTag}">${chromeProfileTag}</option>
-            </select>
+            <input type="text" id="sb-profile" class="mkt-sb-input" value="${chromeProfileTag}">
           </div>
 
           <div class="mkt-form-group">
@@ -593,45 +716,6 @@ function renderSidebar() {
         </div>
       `;
 
-      // Populate profile dropdown in sidebar asynchronously without duplicates
-      (async () => {
-        try {
-          const res = await fetch('https://jrcluodakvudjkwlrrxi.supabase.co/rest/v1/marketplace_profiles?select=*&order=created_at.asc', {
-            headers: {
-              'apikey': 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpyY2x1b2Rha3Z1ZGprd2xycnhpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjkxODQ3NzgsImV4cCI6MjA4NDc2MDc3OH0.XtZdrmmG1YUAj22GPCZB0E48TtY-CdPlmdIGZYECk0s',
-              'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpyY2x1b2Rha3Z1ZGprd2xycnhpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjkxODQ3NzgsImV4cCI6MjA4NDc2MDc3OH0.XtZdrmmG1YUAj22GPCZB0E48TtY-CdPlmdIGZYECk0s'
-            }
-          });
-          if (res.ok) {
-            const data = await res.json();
-            const profSelect = document.getElementById('sb-profile');
-            if (profSelect && Array.isArray(data) && data.length > 0) {
-              const seen = new Set();
-              const unique = [];
-              for (const p of data) {
-                const n = (p.name || '').trim();
-                if (!n) continue;
-                if (!seen.has(n.toLowerCase())) {
-                  seen.add(n.toLowerCase());
-                  unique.push(n);
-                }
-              }
-              if (chromeProfileTag && !seen.has(chromeProfileTag.toLowerCase().trim())) {
-                unique.push(chromeProfileTag.trim());
-              }
-              profSelect.innerHTML = '';
-              for (const u of unique) {
-                const opt = document.createElement('option');
-                opt.value = u;
-                opt.textContent = u;
-                if (chromeProfileTag && chromeProfileTag.toLowerCase().trim() === u.toLowerCase()) opt.selected = true;
-                profSelect.appendChild(opt);
-              }
-            }
-          }
-        } catch (e) {}
-      })();
-
       // Event handlers
       document.getElementById('sb-url').onchange = (e) => {
         let val = e.target.value.trim();
@@ -639,18 +723,22 @@ function renderSidebar() {
         chrome.storage.local.set({ backendUrl: val });
       };
       document.getElementById('sb-profile').onchange = (e) => {
-        chromeProfileTag = e.target.value.trim();
-        chrome.storage.local.set({ chromeProfile: chromeProfileTag });
+        chrome.storage.local.set({ chromeProfile: e.target.value.trim() });
       };
 
       document.getElementById('sb-btn-login').onclick = async () => {
         const email = document.getElementById('sb-email').value.trim();
         const password = document.getElementById('sb-pass').value;
-        const bUrl = document.getElementById('sb-url').value.trim();
+        const bUrl = normalizeBackendUrl(document.getElementById('sb-url').value);
         const statusDiv = document.getElementById('sb-login-status');
 
         if (!email || !password) {
           statusDiv.textContent = 'Please enter both fields.';
+          statusDiv.style.display = 'block';
+          return;
+        }
+        if (!bUrl) {
+          statusDiv.textContent = 'Please enter Backend API URL.';
           statusDiv.style.display = 'block';
           return;
         }
@@ -668,15 +756,23 @@ function renderSidebar() {
           });
 
           if (!res.ok) {
-            const err = await res.json();
-            throw new Error(err.message || 'Invalid credentials');
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.message || `Invalid credentials (HTTP ${res.status})`);
           }
 
           const result = await res.json();
           const tokenVal = result.access_token;
           const userVal = result.user || { email, role: 'user' };
 
-          chrome.storage.local.set({ token: tokenVal, user: userVal }, () => {
+          if (String(userVal.role || '').toLowerCase() === 'superadmin') {
+            throw new Error('Superadmin accounts cannot sync vendor Marketplace chats. Use a Store account.');
+          }
+
+          chrome.storage.local.set({ backendUrl: bUrl, token: tokenVal, user: userVal }, () => {
+            backendUrl = bUrl;
+            token = tokenVal;
+            user = userVal;
+            lastRegisteredProfileKey = '';
             renderSidebar();
             initAssistant();
           });
@@ -689,6 +785,7 @@ function renderSidebar() {
         }
       };
     } else {
+      const storeBadge = [user?.store_name, user?.store_code ? `(${user.store_code})` : ''].filter(Boolean).join(' ') || (user?.store_id ? 'Store Connected' : 'Default Store');
       // Show controls and real-time dashboard inside sidebar
       sidebar.innerHTML = `
         <div class="mkt-sb-header">
@@ -698,7 +795,7 @@ function renderSidebar() {
           </h3>
           <div class="mkt-status-indicator" id="sb-conn-status">
             <span class="mkt-dot mkt-dot-online"></span>
-            <span style="font-size:10px; color:#10b981;">ONLINE</span>
+            <span style="font-size:10px; color:#10b981;">CHECKING</span>
           </div>
         </div>
         <div class="mkt-sb-body">
@@ -706,7 +803,14 @@ function renderSidebar() {
             <div>
               <span class="mkt-sb-label">Logged In As</span>
               <div class="mkt-sb-value" style="font-weight:700; color:#818cf8; margin-top:2px;">
-                ${user.full_name || user.email}
+                ${user?.full_name || user?.email || 'User'}
+              </div>
+              <div style="font-size:10px; color:#94a3b8; margin-top:1px;">${user?.email || ''}</div>
+            </div>
+            <div>
+              <span class="mkt-sb-label">Store (Multivendor)</span>
+              <div class="mkt-sb-value" id="sb-store-name" style="font-weight:700; color:#38bdf8; margin-top:2px;">
+                ${storeBadge}
               </div>
             </div>
             <div>
@@ -718,58 +822,100 @@ function renderSidebar() {
           </div>
 
           <div class="mkt-sb-section">
-            <span class="mkt-sb-label">Active FB Profile</span>
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <span class="mkt-sb-label">Active FB Profile</span>
+              <button id="sb-btn-edit-fbname" style="background:none; border:none; color:#818cf8; font-size:10px; font-weight:700; cursor:pointer; padding:0;">Edit</button>
+            </div>
             <div class="mkt-sb-value" style="font-weight:700; color:#f8fafc; margin-top:2px;" id="sb-profile-name">
               ${activeProfileName}
+            </div>
+            <div id="sb-thread-badge-row" style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:2px;">
+              <span id="sb-thread-role" style="font-size:10px; font-weight:700; padding:2px 7px; border-radius:99px; background:#1e293b; color:#94a3b8;">Ready</span>
+              <span id="sb-cust-orders-badge" style="font-size:10px; font-weight:700; padding:2px 7px; border-radius:99px; background:#1e293b; color:#94a3b8; display:none;"></span>
             </div>
           </div>
 
           <div class="mkt-sb-section">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
               <div>
-                <span class="mkt-sb-label">Unread Chats</span>
-                <div class="mkt-sb-value" id="sb-unread-count" style="font-size:18px; font-weight:800; color:#fbbf24; margin-top:4px;">
-                  0
+                <span class="mkt-sb-label">Unread / Waiting</span>
+                <div style="display:flex; align-items:baseline; gap:6px; margin-top:4px;">
+                  <span class="mkt-sb-value" id="sb-unread-count" style="font-size:18px; font-weight:800; color:#fbbf24;">0</span>
+                  <span id="sb-waiting-count" style="font-size:11px; font-weight:700; color:#38bdf8;">(0 waiting)</span>
                 </div>
               </div>
-              <div>
-                <span class="mkt-sb-label">Active Chat Sender</span>
+              <div style="text-align:right;">
+                <span class="mkt-sb-label">Last Sender</span>
                 <div class="mkt-sb-value" id="sb-sender-status" style="font-size:12px; font-weight:700; color:#38bdf8; margin-top:4px;">
                   Scanning...
                 </div>
               </div>
             </div>
+            <button class="mkt-sb-btn" id="sb-btn-pause-thread" style="display:none; padding:6px 8px; font-size:11px; background:#334155;">
+              ⏸ Pause AI on This Chat (30m)
+            </button>
           </div>
 
-          <div class="mkt-sb-section">
-            <span class="mkt-sb-label">Auto-Reply Configuration</span>
-            <button class="mkt-sb-btn" id="sb-btn-mode" style="background-color: ${isAutoReplyDisabled ? '#f59e0b' : '#10b981'}; margin-top:4px;">
+          <!-- Quick Replies Bar (Phase 2) -->
+          <div class="mkt-sb-section" style="gap:6px;">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <span class="mkt-sb-label">1-Click Quick Replies</span>
+              <button id="sb-btn-refresh-qr" style="background:none; border:none; color:#94a3b8; font-size:10px; cursor:pointer; padding:0;" title="Reload Quick Replies">↻</button>
+            </div>
+            <div id="sb-quick-replies" style="display:flex; flex-wrap:wrap; gap:5px;">
+              <button class="mkt-qr-chip" data-qr-type="price" style="padding:4px 8px; border-radius:6px; background:#1e293b; border:1px solid #475569; color:#e2e8f0; font-size:10px; font-weight:600; cursor:pointer;">💰 Price + Ask</button>
+              <button class="mkt-qr-chip" data-qr-type="order" style="padding:4px 8px; border-radius:6px; background:#1e293b; border:1px solid #475569; color:#e2e8f0; font-size:10px; font-weight:600; cursor:pointer;">📍 Phone &amp; Addr</button>
+              <button class="mkt-qr-chip" data-qr-type="delivery" style="padding:4px 8px; border-radius:6px; background:#1e293b; border:1px solid #475569; color:#e2e8f0; font-size:10px; font-weight:600; cursor:pointer;">🚚 Delivery Info</button>
+            </div>
+          </div>
+
+          <div class="mkt-sb-section" style="gap:8px;">
+            <span class="mkt-sb-label">Auto-Reply &amp; Smart Guards</span>
+            <button class="mkt-sb-btn" id="sb-btn-mode" style="background-color: ${isAutoReplyDisabled ? '#f59e0b' : '#10b981'};">
               ${isAutoReplyDisabled ? 'Mode: Suggest Only' : 'Mode: Auto-Reply'}
             </button>
+            <div style="display:flex; flex-direction:column; gap:5px; font-size:11px; color:#cbd5e1; padding-top:2px;">
+              <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                <input type="checkbox" id="sb-chk-skip-buying" ${skipBuyingChats ? 'checked' : ''} style="accent-color:#6366f1;">
+                <span>Skip my Buying chats</span>
+              </label>
+              <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                <input type="checkbox" id="sb-chk-waiting" ${includeWaitingChats ? 'checked' : ''} style="accent-color:#6366f1;">
+                <span>Scan &ldquo;Waiting for response&rdquo;</span>
+              </label>
+              <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                <input type="checkbox" id="sb-chk-skip-removed" ${skipRemovedListings ? 'checked' : ''} style="accent-color:#6366f1;">
+                <span>Skip Removed / Sold listings</span>
+              </label>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:2px;">
+                <span style="color:#94a3b8; font-size:10px; font-weight:700; text-transform:uppercase;">Reply Delay</span>
+                <select id="sb-sel-delay" style="background:#1e293b; color:#f8fafc; border:1px solid #334155; border-radius:6px; padding:3px 6px; font-size:10px; outline:none;">
+                  <option value="instant" ${replyDelayMode === 'instant' ? 'selected' : ''}>Instant (1-2s)</option>
+                  <option value="fast" ${replyDelayMode === 'fast' ? 'selected' : ''}>Fast (3-6s)</option>
+                  <option value="natural" ${replyDelayMode === 'natural' ? 'selected' : ''}>Natural (5-12s)</option>
+                </select>
+              </div>
+            </div>
           </div>
 
           <div class="mkt-sb-section" style="gap:8px;">
-            <span class="mkt-sb-label">New Chats Auto-Pilot</span>
-            <div style="font-size:11px; color:#64748b; line-height:1.4;">Automatically detect, open, and reply to any new incoming customer messages.</div>
-            <button class="mkt-sb-btn ${isMonitorNewChatsActive ? 'mkt-btn-monitoring' : ''}" id="sb-btn-monitor" style="background-color: ${isMonitorNewChatsActive ? '#10b981' : '#475569'}; margin-top:2px; font-weight:700;">
-              ${isMonitorNewChatsActive ? '⚡ Monitoring Active' : '⚡ Monitor New Chats'}
-            </button>
-          </div>
-
-          <div class="mkt-sb-section" style="gap:8px;">
-            <span class="mkt-sb-label">Background Running</span>
-            <div style="font-size:11px; color:#64748b; line-height:1.4;">Keep scanning and replying even when this tab is minimized, hidden, or inactive.</div>
-            <button class="mkt-sb-btn ${isBackgroundRunningEnabled ? 'mkt-btn-monitoring' : ''}" id="sb-btn-bg-run" style="background-color: ${isBackgroundRunningEnabled ? '#10b981' : '#475569'}; margin-top:2px; font-weight:700;">
-              ${isBackgroundRunningEnabled ? '🟢 Background Active' : '⚪ Background Running'}
-            </button>
-          </div>
-
-          <div class="mkt-sb-section" style="gap:8px;">
-            <span class="mkt-sb-label">Bulk Select &amp; Reply</span>
-            <div style="font-size:11px; color:#64748b; line-height:1.4;">Manually pick which conversations to reply to. Tick each chat, then press Reply.</div>
-            <button class="mkt-sb-btn" id="sb-btn-select-mode" style="background-color:#7c3aed; margin-top:2px;">
-              ☑ Select &amp; Reply Mode
-            </button>
+            <span class="mkt-sb-label">Webapp Sync &amp; Automation</span>
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+              <button class="mkt-sb-btn ${isMonitorNewChatsActive ? 'mkt-btn-monitoring' : ''}" id="sb-btn-monitor" style="background-color: ${isMonitorNewChatsActive ? '#10b981' : '#475569'}; padding:8px 6px; font-size:11px;">
+                ${isMonitorNewChatsActive ? '⚡ Auto-Pilot ON' : '⚡ Auto-Pilot'}
+              </button>
+              <button class="mkt-sb-btn ${isBackgroundRunningEnabled ? 'mkt-btn-monitoring' : ''}" id="sb-btn-bg-run" style="background-color: ${isBackgroundRunningEnabled ? '#10b981' : '#475569'}; padding:8px 6px; font-size:11px;">
+                ${isBackgroundRunningEnabled ? '🟢 Bg Active' : '⚪ Bg Run'}
+              </button>
+            </div>
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+              <button class="mkt-sb-btn" id="sb-btn-sync-chats" style="background-color:#0284c7; padding:8px 6px; font-size:11px;">
+                🔄 Sync Chats
+              </button>
+              <button class="mkt-sb-btn" id="sb-btn-select-mode" style="background-color:#7c3aed; padding:8px 6px; font-size:11px;">
+                ☑ Bulk Select
+              </button>
+            </div>
           </div>
 
           <button class="mkt-sb-btn" id="sb-btn-create-order" style="padding: 12px; font-size:14px;">
@@ -824,13 +970,79 @@ function renderSidebar() {
         enterSelectMode();
       };
 
+      const btnEditFb = document.getElementById('sb-btn-edit-fbname');
+      if (btnEditFb) {
+        btnEditFb.onclick = () => {
+          const next = prompt('Enter your Facebook Marketplace Profile Name:', activeProfileName);
+          if (next && next.trim()) {
+            customFbProfileName = next.trim();
+            activeProfileName = customFbProfileName;
+            lastRegisteredProfileKey = '';
+            chrome.storage.local.set({ customFbProfileName });
+            const el = document.getElementById('sb-profile-name');
+            if (el) el.textContent = activeProfileName;
+            registerProfileWithBackend();
+          }
+        };
+      }
+
+      const btnPause = document.getElementById('sb-btn-pause-thread');
+      if (btnPause) {
+        btnPause.onclick = () => {
+          const { id: tid } = getCustomerDetails();
+          if (!tid || tid === 'customer-id') return;
+          if (isThreadPaused(tid)) resumeThread(tid);
+          else pauseThreadForHuman(tid, 30, 'Paused manually');
+        };
+      }
+
+      const chkBuying = document.getElementById('sb-chk-skip-buying');
+      if (chkBuying) chkBuying.onchange = (e) => {
+        skipBuyingChats = !!e.target.checked;
+        chrome.storage.local.set({ skipBuyingChats });
+      };
+      const chkWaiting = document.getElementById('sb-chk-waiting');
+      if (chkWaiting) chkWaiting.onchange = (e) => {
+        includeWaitingChats = !!e.target.checked;
+        chrome.storage.local.set({ includeWaitingChats });
+      };
+      const chkRemoved = document.getElementById('sb-chk-skip-removed');
+      if (chkRemoved) chkRemoved.onchange = (e) => {
+        skipRemovedListings = !!e.target.checked;
+        chrome.storage.local.set({ skipRemovedListings });
+      };
+      const selDelay = document.getElementById('sb-sel-delay');
+      if (selDelay) selDelay.onchange = (e) => {
+        replyDelayMode = e.target.value;
+        chrome.storage.local.set({ replyDelayMode });
+      };
+
+      const btnSync = document.getElementById('sb-btn-sync-chats');
+      if (btnSync) {
+        btnSync.onclick = () => syncVisibleMarketplaceChats();
+      }
+
+      const btnRefreshQr = document.getElementById('sb-btn-refresh-qr');
+      if (btnRefreshQr) {
+        btnRefreshQr.onclick = () => loadQuickReplies(true);
+      }
+
+      renderQuickReplyChips();
+      loadQuickReplies(false);
+
       document.getElementById('sb-btn-create-order').onclick = () => {
         const details = getCustomerDetails();
+        const recentEntries = getActiveChatEntries().slice(-15);
         window.MarketplaceOrderModal.open(
           details.name,
           details.id,
           activeProfileId,
-          `${activeProfileName} (${chromeProfileTag})`
+          `${activeProfileName} (${chromeProfileTag})`,
+          {
+            productName: details.productName,
+            productPrice: details.productPrice,
+            chatMessages: recentEntries
+          }
         );
       };
 
@@ -841,6 +1053,7 @@ function renderSidebar() {
       };
 
       checkBackendConnection();
+      updatePauseUI();
 
       const logEl = document.getElementById('sb-debug-logs');
       if (logEl) logEl.scrollTop = logEl.scrollHeight;
@@ -848,28 +1061,52 @@ function renderSidebar() {
   });
 }
 
-// Scrape Facebook profile info from DOM
+// Scrape Facebook profile info from DOM (supports Messenger header avatar/account menu + custom user override)
 function getActiveFBProfile() {
-  const profileAnchor = queryOutsideSidebar('a[href*="facebook.com/profile.php"], a[href*="facebook.com/me/"], div[role="navigation"] a[href^="/"]');
-  if (profileAnchor) {
-    const nameText = profileAnchor.textContent?.trim();
-    if (nameText && nameText.length > 2) {
-      activeProfileName = nameText;
-      const label = document.getElementById('sb-profile-name');
-      if (label) label.textContent = nameText;
+  const prevProfileId = activeProfileId;
+  if (customFbProfileName) {
+    activeProfileName = customFbProfileName;
+  } else {
+    const profileCandidates = [
+      queryOutsideSidebar('a[href*="facebook.com/profile.php"]'),
+      queryOutsideSidebar('a[href*="facebook.com/me/"]'),
+      queryOutsideSidebar('[role="banner"] img[alt], [aria-label*="Your profile" i] img[alt]'),
+      queryOutsideSidebar('div[role="navigation"] a[href^="/"]')
+    ];
+    for (const cand of profileCandidates) {
+      if (!cand) continue;
+      const raw = (cand.getAttribute?.('alt') || cand.textContent || '').trim();
+      if (raw && raw.length >= 2 && raw.length <= 45 && !/^(facebook|messenger|home|marketplace|chats|menu|notifications|account|your profile)$/i.test(raw)) {
+        activeProfileName = raw;
+        break;
+      }
     }
   }
+
+  const label = document.getElementById('sb-profile-name');
+  if (label && activeProfileName) label.textContent = activeProfileName;
 
   const cookies = document.cookie;
   const match = cookies.match(/c_user=(\d+)/);
   if (match && match[1]) {
     activeProfileId = match[1];
+  } else if (!activeProfileId) {
+    const userSlug = (user?.id || user?.email || 'default').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
+    const profSlug = (chromeProfileTag || 'profile1').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
+    activeProfileId = `mkt-${userSlug}-${profSlug}`;
+  }
+
+  if (token && activeProfileId && activeProfileId !== prevProfileId) {
+    registerProfileWithBackend();
+    sendHeartbeatToBackend();
   }
 }
 
-// Auto-register Facebook page on backend
+// Auto-register Facebook page on backend (strictly scoped to logged-in user & store)
 async function registerProfileWithBackend() {
-  if (!token) return;
+  if (!token || !activeProfileId) return;
+  const regKey = `${user?.id || ''}:${activeProfileId}:${activeProfileName}:${chromeProfileTag}`;
+  if (regKey === lastRegisteredProfileKey) return;
 
   try {
     const res = await fetchProxy(`${backendUrl}/api/pages`, {
@@ -886,43 +1123,213 @@ async function registerProfileWithBackend() {
       })
     });
     if (res.ok) {
-      console.log('[Marketplace Assistant] Active profile registered on backend.');
+      lastRegisteredProfileKey = regKey;
+      logToUI(`Profile registered (${activeProfileId}) for ${user?.store_name || user?.email || 'account'}`);
+    } else if (res.status === 401) {
+      logToUI('Session expired (401) while registering profile. Please re-login.');
     }
   } catch (e) {
     console.warn('[Marketplace Assistant] Registration failed: ', e);
   }
 }
 
-// Setup real-time listeners and DOM scanning
+// Setup real-time listeners and DOM scanning (async-safe so storage loads before registering)
 function initAssistant() {
-  getActiveFBProfile();
-  registerProfileWithBackend();
+  if (!isExtensionContextValid()) return;
+  loadPersistentProcessedSignatures();
+  chrome.storage.local.get([
+    'backendUrl', 'token', 'chromeProfile', 'user',
+    'skipBuyingChats', 'includeWaitingChats', 'skipRemovedListings',
+    'autoSyncThreads', 'replyDelayMode', 'customFbProfileName'
+  ], async (data) => {
+    backendUrl = normalizeBackendUrl(data.backendUrl) || 'http://localhost:3002';
+    token = data.token || null;
+    chromeProfileTag = data.chromeProfile || 'Profile-1';
+    user = data.user || null;
+    skipBuyingChats = data.skipBuyingChats !== false;
+    includeWaitingChats = data.includeWaitingChats !== false;
+    skipRemovedListings = data.skipRemovedListings !== false;
+    autoSyncThreads = data.autoSyncThreads !== false;
+    replyDelayMode = data.replyDelayMode || 'natural';
+    customFbProfileName = data.customFbProfileName || '';
+    if (customFbProfileName) activeProfileName = customFbProfileName;
+
+    getActiveFBProfile();
+    if (token) {
+      await checkBackendConnection();
+      await registerProfileWithBackend();
+      await sendHeartbeatToBackend();
+      loadQuickReplies(false);
+    }
+  });
 }
 
-// Real-time scraper for unread chats
-function getUnreadCount() {
+// ─── Smart Conversation List Scanner (Detects Unread Dots, Bold Unread, AND "Waiting for your response") ───
+function scanConversationAnchors() {
   const anchors = queryOutsideSidebar('a[href]', true).filter(a => {
     const h = a.getAttribute('href') || '';
     return h.includes('/messages/t/') || h.includes('/t/');
   });
 
-  let unreadCount = 0;
-  anchors.forEach(anchor => {
-    const hasAriaUnread = anchor.getAttribute('aria-label')?.toLowerCase().includes('unread');
+  const results = [];
+  const seenHref = new Set();
+
+  for (const anchor of anchors) {
+    const href = anchor.getAttribute('href') || '';
+    if (!href || seenHref.has(href)) continue;
+    seenHref.add(href);
+
+    const ariaLower = (anchor.getAttribute('aria-label') || '').toLowerCase();
+    const fullText = (anchor.textContent || '').replace(/\s+/g, ' ').trim();
+    const fullLower = fullText.toLowerCase();
+
+    const isRemovedOrSold =
+      fullLower.includes('removed the item') ||
+      fullLower.includes('sold the item') ||
+      fullLower.includes('message unavailable') ||
+      fullLower.includes('no longer available');
+
+    const isYouLast = /\byou:\s*/i.test(fullText) || /\byou sent\b/i.test(fullLower);
+
+    const hasAriaUnread = ariaLower.includes('unread');
     const hasBlueDot = Array.from(anchor.querySelectorAll('div,span')).some(el => {
       const s = window.getComputedStyle(el);
-      const bg = s.backgroundColor;
       const w = parseInt(s.width);
       const h = parseInt(s.height);
-      const isBlue = isBlueColor(bg);
+      const isBlue = isBlueColor(s.backgroundColor);
       const isCircle = s.borderRadius === '50%' || (w > 4 && w < 16 && h === w);
       return isBlue && isCircle;
     });
-    if (hasAriaUnread || hasBlueDot) {
-      unreadCount++;
-    }
-  });
+
+    // Detect Facebook bold unread preview text (fontWeight >= 600 on preview line when last sender wasn't "You:")
+    const leafSpans = Array.from(anchor.querySelectorAll('span, div[dir="auto"]'))
+      .filter(el => el.childElementCount === 0 && el.textContent.trim().length > 1);
+    const hasBoldUnread = !isYouLast && leafSpans.slice(1, 4).some(el => {
+      const fw = parseInt(window.getComputedStyle(el).fontWeight, 10);
+      return fw >= 600 && !isStatusOrNotificationText(el.textContent);
+    });
+
+    // Detect Facebook Marketplace's "X is waiting for your response" status
+    const isWaitingForResponse =
+      !isYouLast &&
+      (fullLower.includes('waiting for your response') ||
+        fullLower.includes('waiting for your reply') ||
+        fullLower.includes('waiting for response'));
+
+    const isUnread = hasAriaUnread || hasBlueDot || hasBoldUnread;
+    const needsAttention = (isUnread || (includeWaitingChats && isWaitingForResponse)) && !(skipRemovedListings && isRemovedOrSold);
+
+    results.push({
+      anchor,
+      href,
+      threadId: getThreadIdFromUrl(href),
+      text: fullText,
+      isUnread,
+      isWaitingForResponse,
+      isRemovedOrSold,
+      isYouLast,
+      needsAttention
+    });
+  }
+  return results;
+}
+
+// Real-time scraper for unread + waiting counts
+function getUnreadCount() {
+  const list = scanConversationAnchors();
+  const unreadCount = list.filter(x => x.isUnread && !(skipRemovedListings && x.isRemovedOrSold)).length;
+  const waitingCount = list.filter(x => !x.isUnread && x.isWaitingForResponse && !(skipRemovedListings && x.isRemovedOrSold)).length;
+  const waitEl = document.getElementById('sb-waiting-count');
+  if (waitEl) waitEl.textContent = `(${waitingCount} waiting)`;
   return unreadCount;
+}
+
+// Helper: find middle chat column horizontal bounds so we NEVER scrape the right-hand Info Panel
+function getChatFeedBounds() {
+  const inputArea = queryOutsideSidebar('div[role="textbox"], div[aria-label="Message"], textarea');
+  if (inputArea) {
+    let parent = inputArea.parentElement;
+    while (parent && parent !== document.body) {
+      const r = parent.getBoundingClientRect();
+      if (r.width >= 320 && r.width <= 1150) {
+        return { left: r.left - 24, right: r.right + 24, center: r.left + r.width / 2 };
+      }
+      parent = parent.parentElement;
+    }
+    const ir = inputArea.getBoundingClientRect();
+    return { left: ir.left - 80, right: ir.right + 80, center: ir.left + ir.width / 2 };
+  }
+  const mainArea = queryOutsideSidebar('div[role="main"]');
+  if (mainArea) {
+    const mr = mainArea.getBoundingClientRect();
+    const rightLimit = mr.width > 850 ? mr.left + mr.width * 0.72 : mr.right;
+    return { left: mr.left, right: rightLimit, center: (mr.left + rightLimit) / 2 };
+  }
+  return { left: 260, right: window.innerWidth - 330, center: (260 + window.innerWidth - 330) / 2 };
+}
+
+function isInsideRightInfoPanel(el) {
+  if (el.closest('[role="complementary"]')) return true;
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return true;
+  const bounds = getChatFeedBounds();
+  // Anything sitting clearly to the right of the composer column belongs to Facebook's right Info Panel
+  if (rect.left > bounds.right - 10) return true;
+  return false;
+}
+
+// Detect whether active chat is a SELLING chat vs YOUR OWN BUYING chat or REMOVED/SOLD listing
+function detectActiveThreadMeta() {
+  const bounds = getChatFeedBounds();
+  const mainArea = queryOutsideSidebar('div[role="main"]') || document.body;
+  const nodes = Array.from(mainArea.querySelectorAll('span, div[dir="auto"], a'));
+  let isBuyingChat = false;
+  let isRemovedOrSold = false;
+
+  for (const el of nodes) {
+    if (el.childElementCount > 1) continue;
+    if (el.closest('#mkt-sidebar') || el.closest('#mkt-order-panel') || el.closest('[role="navigation"]')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.left < bounds.left - 40 || r.left > bounds.right) continue;
+    const t = (el.textContent || '').trim().toLowerCase();
+    if (!t || t.length > 140) continue;
+
+    if (
+      t.includes('you started this chat') ||
+      t === 'view seller profile' ||
+      t.includes('view seller profile')
+    ) {
+      isBuyingChat = true;
+    }
+    if (
+      t === 'no longer available' ||
+      t.includes('removed the item from marketplace') ||
+      t.includes('marked the listing as sold') ||
+      t.includes('sold the item')
+    ) {
+      isRemovedOrSold = true;
+    }
+  }
+
+  return { isBuyingChat, isRemovedOrSold };
+}
+
+function updateThreadRoleBadge(meta) {
+  const el = document.getElementById('sb-thread-role');
+  if (!el) return;
+  if (meta.isBuyingChat) {
+    el.textContent = skipBuyingChats ? '🛒 BUYING (SKIPPED)' : '🛒 BUYING';
+    el.style.background = '#78350f';
+    el.style.color = '#fde68a';
+  } else if (meta.isRemovedOrSold) {
+    el.textContent = '⚠ REMOVED / SOLD';
+    el.style.background = '#881337';
+    el.style.color = '#fecdd3';
+  } else {
+    el.textContent = '🏷 SELLING';
+    el.style.background = '#064e3b';
+    el.style.color = '#6ee7b7';
+  }
 }
 
 // Helper to identify system notices/warnings that are not real messages
@@ -1059,21 +1466,25 @@ function determineSender(el) {
 }
 
 function detectSenderOfElement(el) {
-  // First, check explicit aria-label indicators which are extremely high confidence
+  // 1. Highest confidence: Bubble background color (Blue/Purple/Gradient = Agent, Grey = Customer)
+  const bubbleColor = getBubbleColorType(el);
+  if (bubbleColor === 'colored') {
+    return 'Agent (Us)';
+  }
+  if (bubbleColor === 'grey') {
+    return 'Customer';
+  }
+
+  // 2. Exact agent aria-label check (strict start-of-string / exact phrases — never matches names like "Aayush"!)
   const row = el.closest('div[role="row"], div[data-testid="message_grid"] div[role="presentation"]');
   if (row) {
-    const aria = row.getAttribute('aria-label') || '';
-    if (/(sent by you|you sent|you)/i.test(aria)) {
+    const aria = (row.getAttribute('aria-label') || '').trim();
+    if (/^(?:you sent|sent by you|you replied)\b/i.test(aria) || /\bsent by you\b/i.test(aria)) {
       return 'Agent (Us)';
     }
   }
 
-  const isAgentAria = el.closest('[aria-label*="Sent by You"], [aria-label*="You sent"], [aria-label*="You"], [aria-label*="sent by you"], [aria-label*="you sent"], [aria-label*="you"]');
-  if (isAgentAria) {
-    return 'Agent (Us)';
-  }
-
-  // Use geometry check as the primary structural indicator
+  // 3. Fallback: strict horizontal geometry inside middle chat column
   return determineSender(el);
 }
 
@@ -1081,53 +1492,83 @@ function getActiveChatMessages() {
   const allDirs = queryOutsideSidebar('div[dir="auto"]', true);
 
   return allDirs.filter(el => {
-    // 1. Skip left conversation sidebar list items (wrapped in conversation links)
-    if (el.closest('a[href]')) {
-      return false;
-    }
-
-    // Also skip standard navigation/sidebar roles
-    if (el.closest('[role="navigation"], [aria-label*="Chats" i]')) {
-      return false;
-    }
+    // 1. Skip left conversation sidebar & right info panel
+    if (el.closest('a[href]')) return false;
+    if (el.closest('[role="navigation"], [aria-label*="Chats" i]')) return false;
+    if (isInsideRightInfoPanel(el)) return false;
 
     // 2. Skip composer/input area
-    if (el.closest('[role="textbox"], [contenteditable="true"], form, [aria-label="Message" i]')) {
-      return false;
-    }
+    if (el.closest('[role="textbox"], [contenteditable="true"], form, [aria-label="Message" i]')) return false;
 
-    // 3. Skip headers/banners
-    if (el.closest('h1, h2, h3, h4, [role="heading"], [role="banner"]')) {
-      return false;
-    }
+    // 3. Skip headers/banners/action buttons
+    if (el.closest('h1, h2, h3, h4, [role="heading"], [role="banner"]')) return false;
 
-    // 4. Ensure it has non-empty text content
+    // 4. Ensure non-empty text and skip right-panel UI labels & system notices
     const text = el.textContent.trim();
-    if (!text) {
+    if (!text) return false;
+    if (/^(?:customize chat|chat members|media, files and links|privacy & support|view more items|more options|no longer available|marketplace|mute|search|view seller profile|view buyer profile)$/i.test(text)) {
       return false;
     }
-
-    // 5. Skip system notices
-    if (isSystemNotice(text)) {
-      return false;
-    }
+    if (isSystemNotice(text)) return false;
 
     return true;
   });
 }
 
-// Real-time detector for last message sender
-function detectLastMessageSender() {
-  const messages = getActiveChatMessages();
-  if (messages.length === 0) {
-    const mainArea = queryOutsideSidebar('div[role="main"]');
-    console.log('[MKT Assistant] detectLastMessageSender: no message elements found. Main area present:', !!mainArea);
-    return 'None';
+// Collect BOTH text messages and customer/agent media attachments (images, voice notes, stickers) in DOM order
+function getActiveChatEntries() {
+  const textEls = getActiveChatMessages();
+  const entries = textEls.map(el => ({
+    el,
+    text: el.textContent.trim(),
+    sender: detectSenderOfElement(el) === 'Agent (Us)' ? 'agent' : 'customer',
+    isAttachment: false
+  }));
+
+  // Also capture standalone image / audio / voice bubbles that have no text
+  const mainArea = queryOutsideSidebar('div[role="main"]') || document.body;
+  const rows = Array.from(mainArea.querySelectorAll('div[role="row"]'));
+  for (const row of rows) {
+    if (row.closest('#mkt-sidebar') || row.closest('[role="navigation"]') || isInsideRightInfoPanel(row)) continue;
+    const hasTextInRow = entries.some(e => row.contains(e.el));
+    if (hasTextInRow) continue;
+
+    const audioEl = row.querySelector('audio, [aria-label*="voice" i], [aria-label*="audio" i]');
+    const bigImg = Array.from(row.querySelectorAll('img')).find(img => {
+      const r = img.getBoundingClientRect();
+      return r.width >= 64 && r.height >= 64;
+    });
+
+    if (audioEl || bigImg) {
+      const target = audioEl || bigImg;
+      const sender = determineSender(target) === 'Agent (Us)' ? 'agent' : 'customer';
+      entries.push({
+        el: target,
+        text: audioEl ? '[Voice message]' : '[Image attachment]',
+        sender,
+        isAttachment: true
+      });
+    }
   }
 
-  // The last message in the array is the most recent message
-  const lastMsg = messages[messages.length - 1];
-  return detectSenderOfElement(lastMsg);
+  // Sort strictly by vertical DOM position (top -> bottom)
+  entries.sort((a, b) => {
+    const ra = a.el.getBoundingClientRect();
+    const rb = b.el.getBoundingClientRect();
+    return ra.top - rb.top;
+  });
+
+  return entries;
+}
+
+// Real-time detector for last message sender (handles text + images/voice notes)
+function detectLastMessageSender() {
+  const entries = getActiveChatEntries();
+  if (entries.length === 0) {
+    return 'None';
+  }
+  const last = entries[entries.length - 1];
+  return last.sender === 'agent' ? 'Agent (Us)' : 'Customer';
 }
 
 function getThreadIdFromUrl(url) {
@@ -1140,26 +1581,50 @@ function scrapeListingPriceAndProduct() {
   let price = '';
   let name = '';
 
-  const pricePattern = /^(NPR|Rs\.?|\$)\s*(\d+(?:,\d+)*)\s*-\s*(.+)$/i;
+  // Match single-line "NPR 783 - Product", "Rs. 1,500 - Product", "रु 950 - Product", "$15 - Product"
+  const combinedPattern = /^(NPR|Rs\.?|रु\.?|\$)\s*([\d,]+(?:\.\d+)?)\s*[-–·•]\s*(.+)$/i;
+  // Match standalone price lines inside the Marketplace listing card header ("NPR 783", "Rs. 1,500", "रु 1,200")
+  const standalonePricePattern = /^(NPR|Rs\.?|रु\.?|\$)\s*([\d,]+(?:\.\d+)?)$/i;
 
+  const bounds = getChatFeedBounds();
   const chatPane = queryOutsideSidebar('div[role="main"], div[role="presentation"]');
   const contextArea = chatPane || document.body;
 
   const elements = Array.from(contextArea.querySelectorAll('span, div')).filter(el => {
-    if (el.closest('#mkt-sidebar') || el.closest('#mkt-suggestion-box') || el.closest('.mkt-panel-container')) {
+    if (el.closest('#mkt-sidebar') || el.closest('#mkt-suggestion-box') || el.closest('.mkt-panel-container') || el.closest('[role="navigation"]')) {
       return false;
     }
-    return el.childElementCount === 0 && el.textContent.trim().length > 0;
+    if (el.childElementCount > 0) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.left < bounds.left - 30 || r.left > bounds.right) return false;
+    return el.textContent.trim().length > 0;
   });
 
+  // Pass 1: Combined "Price - Title" format
   for (const el of elements) {
     const text = el.textContent?.trim();
-    if (text && pricePattern.test(text)) {
-      const match = text.match(pricePattern);
+    if (text && combinedPattern.test(text)) {
+      const match = text.match(combinedPattern);
       if (match) {
         price = `${match[1]} ${match[2]}`.trim();
         name = match[3].trim();
         break;
+      }
+    }
+  }
+
+  // Pass 2: Standalone price inside top header / listing card area (top 260px of chat pane)
+  if (!price) {
+    for (const el of elements) {
+      const r = el.getBoundingClientRect();
+      if (r.top > 300) continue;
+      const text = el.textContent?.trim();
+      if (text && standalonePricePattern.test(text)) {
+        const match = text.match(standalonePricePattern);
+        if (match) {
+          price = `${match[1]} ${match[2]}`.trim();
+          break;
+        }
       }
     }
   }
@@ -1334,91 +1799,64 @@ function clickNextUnreadChat() {
   // Only auto-advance if we are in Auto-Reply mode OR Monitor New Chats mode is active
   chrome.storage.local.get(['autoReplyDisabled', 'monitorNewChatsEnabled'], (config) => {
     const isAuto = !config.autoReplyDisabled || !!config.monitorNewChatsEnabled;
-    if (!isAuto) return;
+    if (!isAuto || isBulkSyncRunning || isComposerBusy) return;
 
-    // Scan for all conversation anchors on the page
-    const anchors = queryOutsideSidebar('a[href]', true).filter(a => {
-      const h = a.getAttribute('href') || '';
-      return h.includes('/messages/t/') || h.includes('/t/');
-    });
+    const scanned = scanConversationAnchors();
+    const attentionList = scanned.filter(item => item.needsAttention && !isThreadPaused(item.threadId));
 
-    // Diagnostic tracking for Raj Lc to find unread indicators
-    const rajAnchor = queryOutsideSidebar('a[href]', true).find(a => a.textContent.includes('Raj Lc'));
-    if (rajAnchor) {
-      logToUI("Raj Lc anchor text: '" + rajAnchor.textContent.trim().replace(/\s+/g, ' ') + "'");
-      const children = Array.from(rajAnchor.querySelectorAll('*'));
-      let loggedCount = 0;
-      children.forEach((child, i) => {
-        const s = window.getComputedStyle(child);
-        const bg = s.backgroundColor;
-        const w = parseInt(s.width);
-        const h = parseInt(s.height);
-        if (bg && bg !== 'transparent' && !bg.includes('rgba(0, 0, 0, 0)') && loggedCount < 5) {
-          logToUI("Child #" + i + " " + child.tagName + ", bg: " + bg + ", size: " + w + "x" + h + ", class: " + child.className.substring(0, 20));
-          loggedCount++;
-        }
-      });
-    }
+    const unreadCnt = attentionList.filter(i => i.isUnread).length;
+    const waitCnt = attentionList.filter(i => !i.isUnread && i.isWaitingForResponse).length;
+    logToUI(`Scanner: ${unreadCnt} unread, ${waitCnt} waiting (${scanned.length} visible).`);
 
-    // Find the ones that are unread
-    const unreadAnchors = anchors.filter(anchor => {
-      const hasAriaUnread = anchor.getAttribute('aria-label')?.toLowerCase().includes('unread');
-      const hasBlueDot = Array.from(anchor.querySelectorAll('div,span')).some(el => {
-        const s = window.getComputedStyle(el);
-        const bg = s.backgroundColor;
-        const w = parseInt(s.width);
-        const h = parseInt(s.height);
-        const isBlue = isBlueColor(bg);
-        const isCircle = s.borderRadius === '50%' || (w > 4 && w < 16 && h === w);
-        return isBlue && isCircle;
-      });
-      return hasAriaUnread || hasBlueDot;
-    });
+    const activeThreadId = getThreadIdFromUrl(window.location.href);
 
-    logToUI("Scanner found " + unreadAnchors.length + " unread chats.");
-
-    if (unreadAnchors.length === 0) {
+    for (const item of attentionList) {
+      if (activeThreadId && item.threadId && activeThreadId === item.threadId) {
+        continue;
+      }
+      logToUI(`Opening ${item.isUnread ? 'unread' : 'waiting'} chat: ${item.threadId || 'unknown'}`);
+      lastUnreadChatClickTime = now;
+      sidebarScrollSteps = 0;
+      item.anchor.click();
       return;
     }
 
-    const activeUrl = window.location.href;
-    const activeThreadId = getThreadIdFromUrl(activeUrl);
-    logToUI("Active thread ID: " + activeThreadId);
-
-    let idx = 0;
-    for (const anchor of unreadAnchors) {
-      idx++;
-      const href = anchor.getAttribute('href');
-      const targetThreadId = getThreadIdFromUrl(href);
-      logToUI("Unread Chat #" + idx + " -> ID: " + targetThreadId + ", href: " + href);
-
-      if (activeThreadId && targetThreadId && activeThreadId === targetThreadId) {
-        logToUI("Unread Chat #" + idx + " is the active thread. Skipping.");
-        continue;
+    // Gentle auto-scroll of left conversation list to discover unread/waiting chats below the fold
+    if (scanned.length > 0 && config.monitorNewChatsEnabled) {
+      let scrollContainer = scanned[0].anchor.parentElement;
+      while (scrollContainer && scrollContainer !== document.body) {
+        const style = window.getComputedStyle(scrollContainer);
+        if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && scrollContainer.scrollHeight > scrollContainer.clientHeight + 40) {
+          break;
+        }
+        scrollContainer = scrollContainer.parentElement;
       }
-
-      logToUI("Auto-clicking unread chat: " + (targetThreadId || "unknown"));
-      lastUnreadChatClickTime = now;
-      anchor.click();
-      break;
+      if (scrollContainer && scrollContainer !== document.body) {
+        if (sidebarScrollSteps < 3 && scrollContainer.scrollTop + scrollContainer.clientHeight < scrollContainer.scrollHeight - 40) {
+          scrollContainer.scrollBy({ top: 380, behavior: 'smooth' });
+          sidebarScrollSteps++;
+        } else if (sidebarScrollSteps > 0) {
+          scrollContainer.scrollTo({ top: 0, behavior: 'smooth' });
+          sidebarScrollSteps = 0;
+        }
+      }
     }
   });
 }
 
 function checkActiveChatForUnrepliedMessage() {
   const now = Date.now();
+  if (isBulkSyncRunning || isComposerBusy) return;
 
   // If we are currently typing or scheduled to type a reply, check if the customer has sent a NEW message in the meantime.
-  // If so, we abort the current typing and re-evaluate to reply to all messages combined.
   if (typingOrScheduledKey) {
     const { id: customerId, productName } = getCustomerDetails();
     if (customerId && customerId !== 'customer-id') {
-      const messages = getActiveChatMessages();
+      const entries = getActiveChatEntries();
       let currentLastCustomerText = '';
-      for (let i = messages.length - 1; i >= 0; i--) {
-        const msgEl = messages[i];
-        if (isIncomingMessageElement(msgEl)) {
-          currentLastCustomerText = msgEl.textContent.trim();
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].sender === 'customer') {
+          currentLastCustomerText = entries[i].text;
           break;
         }
       }
@@ -1436,7 +1874,7 @@ function checkActiveChatForUnrepliedMessage() {
     return;
   }
 
-  // If we just clicked/switched to a chat, wait 2 seconds for the messages DOM to load
+  // Wait 2 seconds after switching chats for DOM to settle
   if (now - lastUnreadChatClickTime < 2000) {
     return;
   }
@@ -1444,9 +1882,37 @@ function checkActiveChatForUnrepliedMessage() {
   const { id: customerId, name: customerName, productName } = getCustomerDetails();
   if (!customerId || customerId === 'customer-id') return;
 
-  const lastSender = detectLastMessageSender();
+  // Guard 1: Check Buyer vs Seller & Removed/Sold status
+  const threadMeta = detectActiveThreadMeta();
+  updateThreadRoleBadge(threadMeta);
+  if (skipBuyingChats && threadMeta.isBuyingChat) {
+    const buyKey = customerId + ':BUYING_SKIP';
+    if (buyKey !== lastLoggedSenderState) {
+      lastLoggedSenderState = buyKey;
+      logToUI(`Skipping personal Buying chat (${customerName}).`);
+    }
+    clickNextUnreadChat();
+    return;
+  }
+  if (skipRemovedListings && threadMeta.isRemovedOrSold) {
+    const remKey = customerId + ':REMOVED_SKIP';
+    if (remKey !== lastLoggedSenderState) {
+      lastLoggedSenderState = remKey;
+      logToUI(`Skipping Removed/Sold listing (${customerName}).`);
+    }
+    clickNextUnreadChat();
+    return;
+  }
 
-  // Telemetry log to UI on change of thread or sender to trace identification
+  // Guard 2: Human Takeover Pause (30m)
+  if (isThreadPaused(customerId)) {
+    clickNextUnreadChat();
+    return;
+  }
+
+  const entries = getActiveChatEntries();
+  const lastSender = entries.length === 0 ? 'None' : (entries[entries.length - 1].sender === 'agent' ? 'Agent (Us)' : 'Customer');
+
   const threadKey = customerId + ':' + lastSender;
   if (threadKey !== lastLoggedSenderState) {
     lastLoggedSenderState = threadKey;
@@ -1458,60 +1924,50 @@ function checkActiveChatForUnrepliedMessage() {
   }
 
   if (lastSender === 'Customer') {
-    const messages = getActiveChatMessages();
     const newCustomerMessages = [];
+    let lastAgentAnchor = 'start';
 
-    // Scan backwards to gather all customer messages sent since the last agent message
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msgEl = messages[i];
-      if (isIncomingMessageElement(msgEl)) {
-        const txt = msgEl.textContent.trim();
-        if (txt) {
-          newCustomerMessages.unshift(txt);
-        }
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].sender === 'customer') {
+        if (entries[i].text) newCustomerMessages.unshift(entries[i].text);
       } else {
-        // Hit agent message, stop gathering
+        lastAgentAnchor = (entries[i].text || '').slice(0, 32).toLowerCase();
         break;
       }
     }
 
     if (newCustomerMessages.length > 0) {
-      // Use the last customer message text as the unique signature for keying
       const lastText = newCustomerMessages[newCustomerMessages.length - 1];
       const combinedText = newCustomerMessages.join(' ');
       const cleanProdName = (productName || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
 
+      // Key includes lastAgentAnchor so genuine repeat questions AFTER an agent reply are NEVER blocked!
       const messageKey = customerId + ':' + (cleanProdName || 'none') + ':' + lastText;
-      const messageSignature = customerId + ':' + (cleanProdName || 'none') + ':' + combinedText;
+      const messageSignature = customerId + ':' + (cleanProdName || 'none') + ':' + lastAgentAnchor + ':' + combinedText;
 
       const lastSentAt = processedMessageSignatures.get(messageSignature) || 0;
 
-      // Only process if this exact message signature (combined text) hasn't been processed within 12 hours
-      if ((now - lastSentAt) > 43200000) {
+      if ((now - lastSentAt) > 24 * 60 * 60 * 1000) {
         logToUI("Found new unreplied messages: " + JSON.stringify(newCustomerMessages));
-        processedMessageSignatures.set(messageSignature, now);
+        savePersistentProcessedSignature(messageSignature, now);
         activeProcessingMessageKey = messageKey;
         activeProcessingMessageSignature = messageSignature;
         lastRepliedMessageKey = messageKey;
         handleNewMessage(newCustomerMessages);
       } else {
-        // Already processed, look for other unread chats to process automatically
-        logToUI("Message '" + lastText.substring(0, 15) + "...' already processed. Checking unread list.");
         clickNextUnreadChat();
       }
     } else {
-      // No unreplied text found, check for other unread chats
       clickNextUnreadChat();
     }
   } else if (lastSender === 'Agent (Us)') {
-    // Last message was sent by us, so look for other unread chats to process automatically
     clickNextUnreadChat();
   } else if (lastSender === 'None') {
     if (threadNoneSince === 0) {
       threadNoneSince = now;
     } else if (now - threadNoneSince > 5000) {
-      logToUI("Active thread has no message elements. Moving to next unread chat.");
-      threadNoneSince = 0; // reset
+      logToUI("Active thread has no message elements. Moving to next chat.");
+      threadNoneSince = 0;
       clickNextUnreadChat();
     }
   }
@@ -1549,6 +2005,10 @@ async function handleNewMessage(textOrArray) {
   }
 
   try {
+    const recentMessages = getActiveChatEntries()
+      .slice(-10)
+      .map(e => ({ text: e.text, sender: e.sender, isAttachment: !!e.isAttachment }));
+
     logToUI("Fetching auto-response from backend...");
     const response = await fetchProxy(`${backendUrl}/api/webhooks/marketplace`, {
       method: 'POST',
@@ -1564,7 +2024,8 @@ async function handleNewMessage(textOrArray) {
         messageText: combinedText,
         messageTexts: textsArray,
         productName: productName,
-        productPrice: productPrice
+        productPrice: productPrice,
+        recentMessages: recentMessages
       })
     });
 
@@ -1689,11 +2150,12 @@ function abortTyping(reason) {
   }
   if (activeProcessingMessageKey) {
     if (activeProcessingMessageSignature) {
-      processedMessageSignatures.delete(activeProcessingMessageSignature);
+      removePersistentProcessedSignature(activeProcessingMessageSignature);
       activeProcessingMessageSignature = '';
     }
     activeProcessingMessageKey = '';
   }
+  isComposerBusy = false;
   if (typingTimeoutId) {
     clearTimeout(typingTimeoutId);
     typingTimeoutId = null;
@@ -1724,10 +2186,16 @@ function typeAndSendReply(replyText) {
 
   typingOrScheduledKey = messageKey;
   typingCustomerName = targetCustomer.name;
-  const waitMs = Math.floor(Math.random() * 10000) + 5000;
+  isComposerBusy = true;
+  const waitMs =
+    replyDelayMode === 'instant'
+      ? Math.floor(Math.random() * 1000) + 1000
+      : replyDelayMode === 'fast'
+      ? Math.floor(Math.random() * 3000) + 3000
+      : Math.floor(Math.random() * 7000) + 5000;
   logToUI("Simulating typing: waiting " + (waitMs / 1000).toFixed(1) + "s...");
 
-  typingTimeoutId = safeTimeout(() => {
+  typingTimeoutId = setTimeout(() => {
     try {
       const currentCustomer = getCustomerDetails();
       if (currentCustomer.id !== targetCustomer.id || currentCustomer.name !== targetCustomer.name) {
@@ -1761,28 +2229,51 @@ function typeAndSendReply(replyText) {
         let execSuccess = false;
         try {
           input.focus();
-          execSuccess = document.execCommand('insertText', false, replyText);
-          if (execSuccess) {
+          const oldText = input.textContent || '';
+          document.execCommand('insertText', false, replyText);
+          const newText = input.textContent || '';
+          if (newText.includes(replyText)) {
             logToUI("Background insertText via execCommand succeeded.");
+            execSuccess = true;
           }
         } catch (execErr) {
-          execSuccess = false;
+          console.warn("execCommand failed in background:", execErr);
         }
 
-        // Direct fallback only if execCommand failed
+        // Direct DOM insertion fallback (only run if execCommand failed to populate the composer)
         if (!execSuccess) {
-          try {
-            input.dispatchEvent(new InputEvent('beforeinput', {
-              bubbles: true,
-              cancelable: true,
-              inputType: 'insertText',
-              data: replyText
-            }));
-            execSuccess = true;
-          } catch (ieErr) {}
+          const currentText = input.textContent || '';
+          if (!currentText.includes(replyText.substring(0, Math.min(10, replyText.length)))) {
+            try {
+              input.focus();
+
+              let p = input.querySelector('p');
+              if (!p) {
+                p = document.createElement('p');
+                p.className = 'xdj266r x11i5rnm xat24cr x1mh8g0r x16tdct8';
+                input.appendChild(p);
+              }
+
+              let span = p.querySelector('span[data-lexical-text="true"]') || p.querySelector('span[data-text="true"]') || p.querySelector('span');
+              if (!span) {
+                span = document.createElement('span');
+                span.setAttribute('data-lexical-text', 'true');
+                p.appendChild(span);
+              }
+
+              span.textContent = replyText;
+              p.querySelectorAll('br').forEach(br => br.remove());
+
+              // Tell Lexical/React that the element text has changed without double-inserting
+              input.dispatchEvent(new Event('input', { bubbles: true }));
+              input.dispatchEvent(new Event('change', { bubbles: true }));
+            } catch (domErr) {
+              console.error("Direct DOM text injection failed:", domErr);
+            }
+          }
         }
 
-        charTypingTimeoutId = safeTimeout(() => {
+        charTypingTimeoutId = setTimeout(() => {
           try {
             const checkCustomerFinal = getCustomerDetails();
             if (checkCustomerFinal.id !== targetCustomer.id || checkCustomerFinal.name !== targetCustomer.name) {
@@ -1839,6 +2330,7 @@ function typeAndSendReply(replyText) {
           } finally {
             typingOrScheduledKey = '';
             activeProcessingMessageKey = '';
+            isComposerBusy = false;
           }
         }, 500);
         return;
@@ -1917,6 +2409,7 @@ function typeAndSendReply(replyText) {
               } finally {
                 typingOrScheduledKey = '';
                 activeProcessingMessageKey = '';
+                isComposerBusy = false;
               }
             }, 300);
           }
@@ -1924,6 +2417,7 @@ function typeAndSendReply(replyText) {
           logToUI("Typing error: " + err.message);
           typingOrScheduledKey = '';
           activeProcessingMessageKey = '';
+          isComposerBusy = false;
         }
       }
 
@@ -1933,42 +2427,87 @@ function typeAndSendReply(replyText) {
       logToUI("Typing initialization error: " + err.message);
       typingOrScheduledKey = '';
       activeProcessingMessageKey = '';
+      isComposerBusy = false;
     }
   }, waitMs);
 }
 
-// Periodic check of backend connection
+// Periodic check of backend connection + JWT validity (multivendor aware)
 async function checkBackendConnection() {
   const statusIndicator = document.getElementById('sb-conn-status');
   if (!statusIndicator) return;
 
+  const setBadge = (online, label, color) => {
+    statusIndicator.innerHTML = `
+      <span class="mkt-dot ${online ? 'mkt-dot-online' : 'mkt-dot-offline'}"></span>
+      <span style="font-size:10px; color:${color};">${label}</span>
+    `;
+  };
+
   try {
-    const res = await fetchProxy(`${backendUrl}/api/logistics/cities`);
-    if (res.ok) {
-      statusIndicator.innerHTML = `
-        <span class="mkt-dot mkt-dot-online"></span>
-        <span style="font-size:10px; color:#10b981;">ONLINE</span>
-      `;
+    if (token) {
+      const meRes = await fetchProxy(`${backendUrl}/api/auth/me`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (meRes.ok) {
+        const meData = await meRes.json().catch(() => null);
+        if (meData?.user) {
+          const merged = { ...(user || {}), ...meData.user };
+          const storeChanged = merged.store_id !== user?.store_id || merged.store_name !== user?.store_name;
+          user = merged;
+          if (storeChanged) {
+            chrome.storage.local.set({ user: merged });
+            const storeEl = document.getElementById('sb-store-name');
+            if (storeEl) {
+              storeEl.textContent = [merged.store_name, merged.store_code ? `(${merged.store_code})` : ''].filter(Boolean).join(' ') || 'Store Connected';
+            }
+          }
+        }
+        setBadge(true, 'ONLINE', '#10b981');
+        return;
+      }
+      if (meRes.status === 401) {
+        setBadge(false, 'RE-LOGIN', '#f59e0b');
+        logToUI('Session expired (401). Click Logout and sign in again.');
+        return;
+      }
+      if (meRes.status === 404) {
+        // Fallback for older backend without /api/auth/me: check authenticated /api/pages
+        const pagesRes = await fetchProxy(`${backendUrl}/api/pages`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (pagesRes.ok) {
+          setBadge(true, 'ONLINE', '#10b981');
+          return;
+        }
+        if (pagesRes.status === 401) {
+          setBadge(false, 'RE-LOGIN', '#f59e0b');
+          return;
+        }
+      }
+    }
+
+    const healthRes = await fetchProxy(`${backendUrl}/api/health`);
+    if (healthRes.ok) {
+      setBadge(true, 'ONLINE', '#10b981');
     } else {
-      throw new Error();
+      throw new Error(`HTTP ${healthRes.status}`);
     }
   } catch (e) {
-    statusIndicator.innerHTML = `
-      <span class="mkt-dot mkt-dot-offline"></span>
-      <span style="font-size:10px; color:#ef4444;">OFFLINE</span>
-    `;
+    setBadge(false, 'OFFLINE', '#ef4444');
   }
 }
 
 async function sendHeartbeatToBackend() {
   if (!activeProfileId) return;
 
-  chrome.storage.local.get(['token'], async (store) => {
+  chrome.storage.local.get(['token', 'backendUrl'], async (store) => {
     const activeToken = store.token || token;
-    if (!activeToken) return;
+    const bUrl = normalizeBackendUrl(store.backendUrl) || backendUrl;
+    if (!activeToken || !bUrl) return;
 
     try {
-      await fetchProxy(`${backendUrl}/api/pages/heartbeat`, {
+      const res = await fetchProxy(`${bUrl}/api/pages/heartbeat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1976,11 +2515,29 @@ async function sendHeartbeatToBackend() {
         },
         body: JSON.stringify({
           pageId: activeProfileId,
+          pageName: `${activeProfileName} (${chromeProfileTag})`,
           platform: 'facebook_marketplace'
         })
       });
+      if (res.ok) {
+        const statusIndicator = document.getElementById('sb-conn-status');
+        if (statusIndicator && statusIndicator.textContent?.includes('OFFLINE')) {
+          statusIndicator.innerHTML = `
+            <span class="mkt-dot mkt-dot-online"></span>
+            <span style="font-size:10px; color:#10b981;">ONLINE</span>
+          `;
+        }
+      } else if (res.status === 401) {
+        const statusIndicator = document.getElementById('sb-conn-status');
+        if (statusIndicator) {
+          statusIndicator.innerHTML = `
+            <span class="mkt-dot mkt-dot-offline"></span>
+            <span style="font-size:10px; color:#f59e0b;">RE-LOGIN</span>
+          `;
+        }
+      }
     } catch (e) {
-      // Ignore heartbeat errors
+      // Ignore transient heartbeat errors
     }
   });
 }
@@ -2063,17 +2620,230 @@ function runPeriodicScan() {
           abortTyping(`Thread changed to ${currentCustomer.name} (${currentCustomer.id}).`);
         }
       }
+      updatePauseUI();
+      if (currentCustomer.id !== 'customer-id') {
+        fetchCustomerOrdersBadge(currentCustomer.id);
+      }
+    }
+
+    // 3b. Auto-sync active Selling thread history to webapp (every 45s per thread, never triggers auto-reply)
+    if (autoSyncThreads && currentCustomer.id && currentCustomer.id !== 'customer-id' && !isBulkSyncRunning) {
+      const meta = detectActiveThreadMeta();
+      updateThreadRoleBadge(meta);
+      if (!meta.isBuyingChat) {
+        const lastSync = syncedThreadsAt.get(currentCustomer.id) || 0;
+        if (now - lastSync > 45000) {
+          syncedThreadsAt.set(currentCustomer.id, now);
+          syncCurrentThreadToBackend();
+        }
+      }
     }
 
     // 4. Check active chat for unreplied customer message
     checkActiveChatForUnrepliedMessage();
 
-    // 5. Check for pending messages to type & send
-    if (now - lastPendingCheckTime > 4000) {
+    // 5. Check for pending messages to type & send (respecting composer mutex)
+    if (now - lastPendingCheckTime > 4000 && !isComposerBusy && !typingOrScheduledKey && !isBulkSyncRunning) {
       lastPendingCheckTime = now;
       checkPendingMessages();
     }
   }
+}
+
+// ─── Phase 1 & 2 Helpers: Thread History Sync, Bulk Chat Sync, Quick Replies & Past Orders ───
+
+async function syncCurrentThreadToBackend() {
+  if (!token || !activeProfileId) return { syncedCount: 0 };
+  const details = getCustomerDetails();
+  if (!details.id || details.id === 'customer-id') return { syncedCount: 0 };
+
+  const entries = getActiveChatEntries().slice(-12);
+  if (entries.length === 0) return { syncedCount: 0 };
+
+  try {
+    const res = await fetchProxy(`${backendUrl}/api/webhooks/marketplace/sync-thread`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        profileId: activeProfileId,
+        profileName: `${activeProfileName} (${chromeProfileTag})`,
+        customerId: details.id,
+        customerName: details.name,
+        productName: details.productName,
+        productPrice: details.productPrice,
+        messages: entries.map(e => ({ text: e.text, sender: e.sender, isAttachment: !!e.isAttachment }))
+      })
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (data?.syncedCount > 0) {
+        logToUI(`☁ Synced ${data.syncedCount} msg(s) for ${details.name} to webapp.`);
+      }
+      return data;
+    }
+  } catch (e) {
+    console.warn('[SyncThread] Error:', e);
+  }
+  return { syncedCount: 0 };
+}
+
+async function syncVisibleMarketplaceChats() {
+  if (!token || isBulkSyncRunning) return;
+  const btn = document.getElementById('sb-btn-sync-chats');
+  const scanned = scanConversationAnchors().filter(x => !(skipRemovedListings && x.isRemovedOrSold)).slice(0, 12);
+  if (scanned.length === 0) {
+    logToUI('Sync Chats: No Marketplace conversations visible in left sidebar.');
+    return;
+  }
+
+  isBulkSyncRunning = true;
+  if (btn) { btn.disabled = true; btn.textContent = `Syncing 0/${scanned.length}...`; }
+  logToUI(`🔄 Starting sync of ${scanned.length} Marketplace chats to webapp...`);
+
+  let totalMsgs = 0;
+  let syncedThreads = 0;
+  try {
+    for (let i = 0; i < scanned.length; i++) {
+      if (btn) btn.textContent = `Syncing ${i + 1}/${scanned.length}...`;
+      scanned[i].anchor.click();
+      await new Promise(r => setTimeout(r, 2000));
+      const meta = detectActiveThreadMeta();
+      if (skipBuyingChats && meta.isBuyingChat) continue;
+      const result = await syncCurrentThreadToBackend();
+      syncedThreads++;
+      totalMsgs += Number(result?.syncedCount || 0);
+    }
+    logToUI(`✅ Sync complete: ${syncedThreads} chats checked, ${totalMsgs} new msgs synced.`);
+  } catch (e) {
+    logToUI(`❌ Sync error: ${e.message}`);
+  } finally {
+    isBulkSyncRunning = false;
+    if (btn) { btn.disabled = false; btn.textContent = '🔄 Sync Chats'; }
+  }
+}
+
+async function loadQuickReplies(force = false) {
+  if (!token) return;
+  if (quickRepliesLoaded && !force) {
+    renderQuickReplyChips();
+    return;
+  }
+  try {
+    const res = await fetchProxy(`${backendUrl}/api/templates/quick-reply`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => []);
+      quickReplyTemplates = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : []);
+      quickRepliesLoaded = true;
+      renderQuickReplyChips();
+    }
+  } catch { /* ignore */ }
+}
+
+function renderQuickReplyChips() {
+  const wrap = document.getElementById('sb-quick-replies');
+  if (!wrap) return;
+
+  const builtIns = [
+    { key: 'price', label: '💰 Price + Ask' },
+    { key: 'order', label: '📍 Phone & Addr' },
+    { key: 'delivery', label: '🚚 Delivery Info' }
+  ];
+
+  let html = builtIns.map(b =>
+    `<button class="mkt-qr-chip" data-qr-type="${b.key}" style="padding:4px 8px; border-radius:6px; background:#1e293b; border:1px solid #475569; color:#e2e8f0; font-size:10px; font-weight:600; cursor:pointer;">${b.label}</button>`
+  ).join('');
+
+  quickReplyTemplates.slice(0, 6).forEach((tpl, idx) => {
+    const title = String(tpl.title || `Reply ${idx + 1}`).slice(0, 18);
+    html += `<button class="mkt-qr-chip" data-qr-idx="${idx}" style="padding:4px 8px; border-radius:6px; background:#312e81; border:1px solid #6366f1; color:#e0e7ff; font-size:10px; font-weight:600; cursor:pointer;" title="${String(tpl.message || '').replace(/"/g, '&quot;')}">${title}</button>`;
+  });
+
+  wrap.innerHTML = html;
+
+  wrap.querySelectorAll('.mkt-qr-chip').forEach(btn => {
+    btn.onclick = async () => {
+      if (isComposerBusy) {
+        logToUI('Composer is busy sending another message.');
+        return;
+      }
+      const details = getCustomerDetails();
+      const type = btn.getAttribute('data-qr-type');
+      const idxAttr = btn.getAttribute('data-qr-idx');
+      let msg = '';
+
+      if (type === 'price') {
+        const pName = details.productName || 'यो प्रोडक्ट';
+        const pPrice = details.productPrice;
+        msg = pPrice
+          ? `${pName} को Price ${pPrice} हो। अर्डरको लागि कृपया हजुरको नाम, फोन नम्बर र डेलिभरी ठेगाना पठाउनुहोला।`
+          : `${pName} उपलब्ध छ। अर्डरको लागि कृपया हजुरको नाम, फोन नम्बर र डेलिभरी ठेगाना पठाउनुहोला।`;
+      } else if (type === 'order') {
+        msg = 'अर्डर कन्फर्म गर्न कृपया हजुरको पूरा नाम, फोन नम्बर र डेलिभरी ठेगाना पठाउनुहोला। धन्यवाद!';
+      } else if (type === 'delivery') {
+        msg = 'काठमाडौं उपत्यका भित्र Home Delivery उपलब्ध छ र बाहिर सबै प्रमुख सहरहरूमा Courier बाट पठाइन्छ।';
+      } else if (idxAttr !== null) {
+        const tpl = quickReplyTemplates[Number(idxAttr)];
+        msg = String(tpl?.message || '')
+          .replace(/\{\{\s*Product\s*Name\s*\}\}/gi, details.productName || '')
+          .replace(/\{\{\s*Price\s*\}\}/gi, details.productPrice || '');
+      }
+
+      if (!msg.trim()) return;
+      isComposerBusy = true;
+      try {
+        const ok = await typeAndSendReplyDirectly(msg.trim());
+        if (ok && details.id && details.id !== 'customer-id') {
+          pauseThreadForHuman(details.id, 30, 'Quick Reply sent');
+        }
+      } finally {
+        isComposerBusy = false;
+      }
+    };
+  });
+}
+
+async function fetchCustomerOrdersBadge(customerId) {
+  const badge = document.getElementById('sb-cust-orders-badge');
+  if (!badge || !token || !customerId || customerId === 'customer-id') {
+    if (badge) badge.style.display = 'none';
+    return;
+  }
+
+  const cached = customerOrdersCache.get(customerId);
+  let orders = null;
+  if (cached && Date.now() - cached.at < 60000) {
+    orders = cached.orders;
+  } else {
+    try {
+      const res = await fetchProxy(`${backendUrl}/api/orders?customer_id=${encodeURIComponent(customerId)}`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => []);
+        orders = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : []);
+        customerOrdersCache.set(customerId, { orders, at: Date.now() });
+      }
+    } catch { /* ignore */ }
+  }
+
+  if (!orders || orders.length === 0) {
+    badge.style.display = 'none';
+    return;
+  }
+
+  const cancelled = orders.filter(o => /cancel|return|fail/i.test(String(o.order_status || ''))).length;
+  badge.style.display = '';
+  badge.textContent = cancelled > 0
+    ? `📦 ${orders.length} Orders (${cancelled} ⚠)`
+    : `📦 ${orders.length} Past Order${orders.length > 1 ? 's' : ''}`;
+  badge.style.background = cancelled > 0 ? '#7f1d1d' : '#1e3a8a';
+  badge.style.color = cancelled > 0 ? '#fecaca' : '#bfdbfe';
+  badge.title = orders.slice(0, 5).map(o => `#${o.order_number || ''} · ${o.order_status || 'New'} · Rs.${o.total_amount || 0}`).join('\n');
 }
 
 let lastPendingCheckTime = 0;
@@ -2131,14 +2901,21 @@ async function processPendingMessage(msgObj) {
     } else {
       // If anchor not found in sidebar list, navigate there directly
       window.location.href = `https://www.facebook.com/messages/t/${recipientId}`;
+      // Wait for page to reload/navigate
       return;
     }
-    // Wait a brief delay for DOM to load after clicking using safeSleep (unthrottled)
-    await safeSleep(2500);
+    // Wait a brief delay for DOM to load after clicking
+    await new Promise(resolve => setTimeout(resolve, 3000));
   }
 
-  // 2. We are on the correct thread, type and send it!
-  const success = await typeAndSendReplyDirectly(text);
+  // 2. We are on the correct thread, type and send it under shared composer mutex!
+  isComposerBusy = true;
+  let success = false;
+  try {
+    success = await typeAndSendReplyDirectly(text);
+  } finally {
+    isComposerBusy = false;
+  }
 
   if (success) {
     logToUI(`[Pending Send] Message sent successfully. Notifying backend...`);
@@ -2158,7 +2935,7 @@ async function processPendingMessage(msgObj) {
       });
     });
   } else {
-    logToUI(`[Pending Send] Send attempt in-progress or composer not cleared. Will retry.`);
+    logToUI(`[Pending Send] Failed to type/send message. Will retry.`);
   }
 }
 
@@ -2172,42 +2949,66 @@ async function typeAndSendReplyDirectly(replyText) {
   input.focus();
   logToUI("[Pending Send] Inserting text: '" + replyText.substring(0, 25) + "...'");
 
-  // Focus cursor at the end and clear any leftover text
+  let execSuccess = false;
   try {
-    document.execCommand('selectAll', false, null);
-    document.execCommand('delete', false, null);
     const selection = window.getSelection();
     const range = document.createRange();
     range.selectNodeContents(input);
     range.collapse(false);
     selection.removeAllRanges();
     selection.addRange(range);
-  } catch (e) {}
-
-  let execSuccess = false;
-
-  // Attempt 1: execCommand (Standard)
-  try {
-    execSuccess = document.execCommand('insertText', false, replyText);
-  } catch (execErr) {
-    execSuccess = false;
+  } catch (e) {
+    console.warn("Could not focus cursor explicitly:", e);
   }
 
-  // Attempt 2: beforeinput InputEvent (Only if execCommand returned false/failed)
+  // Preferred reliable Lexical/React insertion: ClipboardEvent paste -> execCommand -> beforeinput -> DOM span
+  try {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', replyText);
+    const pasteEv = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    input.dispatchEvent(pasteEv);
+    if ((input.textContent || '').includes(replyText.slice(0, Math.min(12, replyText.length)))) {
+      execSuccess = true;
+    }
+  } catch { /* fallback below */ }
+
   if (!execSuccess) {
     try {
-      input.dispatchEvent(new InputEvent('beforeinput', {
-        bubbles: true,
-        cancelable: true,
-        inputType: 'insertText',
-        data: replyText
-      }));
-      execSuccess = true;
-    } catch (ieErr) {}
+      document.execCommand('insertText', false, replyText);
+      const newText = input.textContent || '';
+      if (newText.includes(replyText.slice(0, Math.min(12, replyText.length)))) {
+        execSuccess = true;
+      }
+    } catch (execErr) {
+      console.warn("execCommand failed in foreground:", execErr);
+    }
   }
 
-  // Use unthrottled safeSleep
-  await safeSleep(400);
+  if (!execSuccess) {
+    try {
+      let p = input.querySelector('p');
+      if (!p) {
+        p = document.createElement('p');
+        p.className = 'xdj266r x11i5rnm xat24cr x1mh8g0r x16tdct8';
+        input.appendChild(p);
+      }
+      let span = p.querySelector('span[data-lexical-text="true"]') || p.querySelector('span[data-text="true"]') || p.querySelector('span');
+      if (!span) {
+        span = document.createElement('span');
+        span.setAttribute('data-lexical-text', 'true');
+        p.appendChild(span);
+      }
+      span.textContent = replyText;
+      p.querySelectorAll('br').forEach(br => br.remove());
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      execSuccess = true;
+    } catch (domErr) {
+      console.error("Direct DOM text injection failed:", domErr);
+    }
+  }
+
+  await new Promise(resolve => setTimeout(resolve, 800));
 
   const textLength = (input.textContent || '').trim().length;
   if (textLength === 0) {
@@ -2215,70 +3016,47 @@ async function typeAndSendReplyDirectly(replyText) {
     return false;
   }
 
-  // Full mouse event helper
-  const dispatchFullClick = (elem) => {
-    elem.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: window }));
-    elem.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
-    elem.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
-    elem.click();
-  };
+  // Click send button
+  const allButtons = queryOutsideSidebar('div[role="button"], button', true);
+  let finalSendBtn = allButtons.find(b => {
+    const label = (b.getAttribute('aria-label') || '').toLowerCase();
+    return label === 'send' || label === 'press enter to send';
+  });
 
-  // Keyboard Enter helper
-  const dispatchEnterKey = () => {
-    const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true, view: window };
-    input.dispatchEvent(new KeyboardEvent('keydown', opts));
-    input.dispatchEvent(new KeyboardEvent('keypress', opts));
-    input.dispatchEvent(new KeyboardEvent('keyup', opts));
-  };
-
-  // Try sending up to 3 times and check if composer clears
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const allButtons = queryOutsideSidebar('div[role="button"], button', true);
-    let finalSendBtn = allButtons.find(b => {
+  if (!finalSendBtn) {
+    finalSendBtn = allButtons.find(b => {
       const label = (b.getAttribute('aria-label') || '').toLowerCase();
-      return (label === 'send' || label.includes('press enter to send')) && !label.includes('like');
+      if (label.includes('like')) return false;
+      const svg = b.querySelector('svg');
+      if (svg) {
+        const fill = svg.getAttribute('fill') || '';
+        return fill === '#0084ff' || svg.querySelector('path');
+      }
+      return false;
     });
-
-    if (!finalSendBtn) {
-      finalSendBtn = allButtons.find(b => {
-        const label = (b.getAttribute('aria-label') || '').toLowerCase();
-        if (label.includes('like') || label.includes('thumbs') || label.includes('attach')) return false;
-        const svg = b.querySelector('svg');
-        if (svg) {
-          const fill = svg.getAttribute('fill') || '';
-          return fill === '#0084ff' || fill.includes('blue') || svg.querySelector('path');
-        }
-        return false;
-      });
-    }
-
-    if (finalSendBtn) {
-      dispatchFullClick(finalSendBtn);
-      logToUI(`[Pending Send] Attempt ${attempt}: Triggered Send button.`);
-    } else {
-      dispatchEnterKey();
-      logToUI(`[Pending Send] Attempt ${attempt}: Dispatched Enter key.`);
-    }
-
-    // Wait and verify if composer text was sent/cleared
-    await safeSleep(600);
-
-    const remaining = (input.textContent || '').trim();
-    if (remaining.length === 0) {
-      logToUI("[Pending Send] Message sent successfully (composer cleared)!");
-      return true;
-    }
   }
 
-  // Verify final state
-  const finalRemaining = (input.textContent || '').trim();
-  if (finalRemaining.length === 0) {
-    logToUI("[Pending Send] Message sent successfully!");
+  if (finalSendBtn) {
+    finalSendBtn.click();
+    logToUI("[Pending Send] Sent via Send button!");
+    return true;
+  } else {
+    const dispatchKey = (type) => {
+      input.dispatchEvent(new KeyboardEvent(type, {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true
+      }));
+    };
+    dispatchKey('keydown');
+    dispatchKey('keypress');
+    dispatchKey('keyup');
+    logToUI("[Pending Send] Sent via Enter simulation!");
     return true;
   }
-
-  logToUI("[Pending Send] Composer text not cleared yet. Will retry next cycle.");
-  return false;
 }
 
 async function syncCustomerNameWithBackend(customerId, customerName) {

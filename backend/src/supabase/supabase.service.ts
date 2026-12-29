@@ -38,10 +38,149 @@ export class SupabaseService {
             .from('pages')
             .select('store_id')
             .eq('page_id', pageId)
+            .not('store_id', 'is', null)
             .order('created_at', { ascending: false })
             .limit(1)
             .maybeSingle();
         return data?.store_id || null;
+    }
+
+    /**
+     * Record & retrieve the logged-in user who owns a Marketplace Extension profile (scoped to storeId + pageId).
+     * Persisted in `settings` so ownership survives backend restarts without needing a schema migration.
+     */
+    private marketplaceOwnerCache = new Map<string, { userId: string; email?: string; fullName?: string; at: number }>();
+
+    async setMarketplaceProfileOwner(
+        storeId: string | null | undefined,
+        pageId: string,
+        owner: { userId: string; email?: string; fullName?: string }
+    ): Promise<void> {
+        if (!pageId || !owner?.userId) return;
+        const scope = storeId || 'global';
+        const cacheKey = `${scope}:${pageId}`;
+        const existing = this.marketplaceOwnerCache.get(cacheKey);
+        if (existing && existing.userId === owner.userId && Date.now() - existing.at < 5 * 60 * 1000) {
+            return;
+        }
+        this.marketplaceOwnerCache.set(cacheKey, { ...owner, at: Date.now() });
+
+        const settingKey = `mkt_profile_owner_${scope}_${pageId}`;
+        const payload = JSON.stringify({
+            userId: owner.userId,
+            email: owner.email || null,
+            fullName: owner.fullName || null,
+            storeId: storeId || null,
+            pageId,
+            updatedAt: new Date().toISOString(),
+        });
+
+        try {
+            const client = this.getClient();
+            const { data: row } = await client
+                .from('settings')
+                .select('key')
+                .eq('key', settingKey)
+                .limit(1)
+                .maybeSingle();
+
+            if (row) {
+                await client
+                    .from('settings')
+                    .update({ value: payload, updated_at: new Date().toISOString() })
+                    .eq('key', settingKey);
+            } else {
+                await client
+                    .from('settings')
+                    .insert({
+                        key: settingKey,
+                        value: payload,
+                        ...(storeId ? { store_id: storeId } : {}),
+                        updated_at: new Date().toISOString(),
+                    });
+            }
+        } catch (err: any) {
+            console.warn(`[Supabase] Failed to save marketplace owner for ${pageId}:`, err?.message);
+        }
+    }
+
+    async getMarketplaceProfileOwnersMap(storeId?: string | null): Promise<Map<string, { userId: string; email?: string; fullName?: string }>> {
+        const result = new Map<string, { userId: string; email?: string; fullName?: string }>();
+        const scope = storeId || 'global';
+        const prefix = `mkt_profile_owner_${scope}_`;
+
+        try {
+            let query = this.getClient()
+                .from('settings')
+                .select('key, value')
+                .like('key', `${prefix}%`);
+            if (storeId) {
+                query = query.eq('store_id', storeId);
+            }
+            const { data } = await query;
+            for (const row of data || []) {
+                try {
+                    const parsed = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
+                    const pageId = parsed?.pageId || String(row.key).slice(prefix.length);
+                    if (pageId && parsed?.userId) {
+                        result.set(String(pageId), {
+                            userId: String(parsed.userId),
+                            email: parsed.email || undefined,
+                            fullName: parsed.fullName || undefined,
+                        });
+                    }
+                } catch {
+                    // ignore malformed JSON
+                }
+            }
+        } catch (err: any) {
+            console.warn('[Supabase] Failed to load marketplace owners map:', err?.message);
+        }
+
+        // Merge in-memory entries as freshest fallback
+        for (const [k, v] of this.marketplaceOwnerCache.entries()) {
+            if (k.startsWith(`${scope}:`)) {
+                const pageId = k.slice(scope.length + 1);
+                if (!result.has(pageId)) {
+                    result.set(pageId, { userId: v.userId, email: v.email, fullName: v.fullName });
+                }
+            }
+        }
+
+        return result;
+    }
+
+    /**
+     * Backfill legacy facebook_marketplace rows that had store_id = NULL for a given pageId
+     * when the owning logged-in store user reconnects via the Chrome Extension.
+     */
+    async claimOrphanMarketplaceData(pageId: string, storeId?: string | null): Promise<void> {
+        if (!pageId || !storeId) return;
+        try {
+            const client = this.getClient();
+            await Promise.all([
+                client
+                    .from('pages')
+                    .update({ store_id: storeId })
+                    .eq('page_id', pageId)
+                    .eq('platform', 'facebook_marketplace')
+                    .is('store_id', null),
+                client
+                    .from('conversations')
+                    .update({ store_id: storeId })
+                    .eq('page_id', pageId)
+                    .eq('platform', 'facebook_marketplace')
+                    .is('store_id', null),
+                client
+                    .from('messages')
+                    .update({ store_id: storeId })
+                    .eq('page_id', pageId)
+                    .eq('platform', 'facebook_marketplace')
+                    .is('store_id', null),
+            ]);
+        } catch (err: any) {
+            console.warn(`[Supabase] claimOrphanMarketplaceData warning for ${pageId}:`, err?.message);
+        }
     }
 
     /**
@@ -368,35 +507,74 @@ export class SupabaseService {
             query = query.eq('customer_id', customerId);
         }
 
-        // Apply RBAC filtering
+        // Load Marketplace profile ownership map for this store so each logged-in user
+        // sees the Marketplace chats synced by THEIR logged-in extension account.
+        const mktOwnersMap = user?.id
+            ? await this.getMarketplaceProfileOwnersMap(user.store_id)
+            : new Map<string, { userId: string; email?: string; fullName?: string }>();
+        const ownedMktPageIds: string[] = [];
+        if (user?.id) {
+            for (const [pid, owner] of mktOwnersMap.entries()) {
+                if (owner.userId === user.id) ownedMktPageIds.push(pid);
+            }
+        }
+
+        // Apply RBAC filtering for non-admin staff (always keeping their own Marketplace extension profiles!)
         if (user && user.role === 'user') {
-            const allowedPlatforms = user.platforms || [];
-            const allowedAccounts = user.accounts || [];
+            const allowedPlatforms = Array.isArray(user.platforms) ? [...user.platforms] : [];
+            const allowedAccounts = Array.isArray(user.accounts) ? [...user.accounts] : [];
 
-            console.log(`[RBAC Debug] Filtering for user ${user.id || 'unknown'}: Platforms=${JSON.stringify(allowedPlatforms)}, Accounts=${JSON.stringify(allowedAccounts)}`);
+            if (ownedMktPageIds.length > 0) {
+                if (allowedPlatforms.length > 0 && !allowedPlatforms.includes('facebook_marketplace')) {
+                    allowedPlatforms.push('facebook_marketplace');
+                }
+                if (allowedAccounts.length > 0) {
+                    for (const pid of ownedMktPageIds) {
+                        if (!allowedAccounts.includes(pid)) allowedAccounts.push(pid);
+                    }
+                }
+            }
 
-            if (allowedPlatforms.length === 0 && allowedAccounts.length === 0) {
+            console.log(`[RBAC Debug] Filtering for user ${user.id || 'unknown'}: Platforms=${JSON.stringify(allowedPlatforms)}, Accounts=${JSON.stringify(allowedAccounts)}, OwnedMkt=${JSON.stringify(ownedMktPageIds)}`);
+
+            if (allowedPlatforms.length === 0 && allowedAccounts.length === 0 && ownedMktPageIds.length === 0) {
                 console.warn('[RBAC] Restricted user has no permissions. Returning empty results.');
                 return [];
             }
 
-            // Filter by Platform (if restricted)
-            if (allowedPlatforms.length > 0) {
-                query = query.in('platform', allowedPlatforms);
-            }
-
-            // Filter by Account/Page (if restricted)
-            if (allowedAccounts.length > 0) {
-                query = query.in('page_id', allowedAccounts);
+            // If user only has their own marketplace profiles and no other RBAC grants, scope strictly to those
+            if (allowedPlatforms.length === 0 && allowedAccounts.length === 0 && ownedMktPageIds.length > 0) {
+                query = query.eq('platform', 'facebook_marketplace').in('page_id', ownedMktPageIds);
+            } else {
+                if (allowedPlatforms.length > 0) {
+                    query = query.in('platform', allowedPlatforms);
+                }
+                if (allowedAccounts.length > 0) {
+                    query = query.in('page_id', allowedAccounts);
+                }
             }
         }
 
-        const { data: conversations, error } = await query.range(offset, offset + limit - 1);
+        const { data: rawConversations, error } = await query.range(offset, offset + limit - 1);
 
         if (error) {
             console.error('Error fetching conversations:', error);
             throw error;
         }
+
+        // Per-user Marketplace ownership isolation:
+        // If a facebook_marketplace profile is owned by a specific logged-in user, show its chats ONLY to that user!
+        // (Legacy/unclaimed marketplace chats with no recorded owner remain visible to the store's admin.)
+        const conversations = (rawConversations || []).filter((c: any) => {
+            if (c.platform !== 'facebook_marketplace' || !user?.id) return true;
+            const pid = c.page_id ? String(c.page_id) : '';
+            const owner = pid ? mktOwnersMap.get(pid) : undefined;
+            if (!owner) {
+                // Legacy unowned chat: visible to store admin or if user explicitly granted access
+                return String(user.role || '').toLowerCase() === 'admin';
+            }
+            return owner.userId === user.id;
+        });
 
         // Efficiently fetch latest orders for all customers in ONE query
         const customerIds = conversations.map(c => c.customer_id).filter(Boolean);
@@ -859,11 +1037,17 @@ export class SupabaseService {
     /**
      * Get page by ID (for internal use)
      */
-    async getPageByFacebookId(pageId: string) {
-        const { data, error } = await this.getClient()
+    async getPageByFacebookId(pageId: string, storeId?: string | null) {
+        let query = this.getClient()
             .from('pages')
             .select('*')
-            .eq('page_id', pageId)
+            .eq('page_id', pageId);
+
+        if (storeId) {
+            query = query.eq('store_id', storeId);
+        }
+
+        const { data, error } = await query
             .order('created_at', { ascending: false })
             .limit(1)
             .maybeSingle();

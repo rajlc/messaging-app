@@ -33,7 +33,7 @@
       margin-bottom: 4px;
       color: #94a3b8;
     }
-    input, select {
+    input {
       width: 100%;
       box-sizing: border-box;
       padding: 8px 12px;
@@ -44,9 +44,8 @@
       font-size: 13px;
       outline: none;
       transition: all 0.2s;
-      cursor: pointer;
     }
-    input:focus, select:focus {
+    input:focus {
       border-color: #6366f1;
       box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
     }
@@ -114,13 +113,8 @@
   </div>
 
   <div class="form-group">
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-      <label for="chrome-profile" style="margin-bottom: 0;">Chrome Profile Tag</label>
-      <span id="btn-refresh-profiles" style="font-size: 11px; color: #818cf8; cursor: pointer; user-select: none; font-weight: 600;" title="Refresh marketplace profiles from settings">↻ Refresh</span>
-    </div>
-    <select id="chrome-profile">
-      <option value="">Loading profiles...</option>
-    </select>
+    <label for="chrome-profile">Chrome Profile Tag</label>
+    <input type="text" id="chrome-profile" placeholder="e.g. Profile 1, Bagmati-1">
   </div>
 
   <hr style="border: 0; border-top: 1px solid #334155; margin: 16px 0;">
@@ -142,7 +136,8 @@
   <!-- Authenticated App Section -->
   <div id="app-section">
     <div class="status" style="margin-bottom: 12px;">
-      <div style="margin-bottom: 4px;">User: <span id="logged-in-user" class="status-value" style="color: #6366f1;">-</span></div>
+      <div style="margin-bottom: 4px;">User: <span id="logged-in-user" class="status-value" style="color: #818cf8;">-</span></div>
+      <div style="margin-bottom: 4px;">Store: <span id="logged-in-store" class="status-value" style="color: #38bdf8;">-</span></div>
       <div>Role: <span id="logged-in-role" class="status-value">-</span></div>
     </div>
     <button id="btn-logout" class="secondary">Logout</button>
@@ -153,7 +148,7 @@
   </div>
 
   <div class="info">
-    FB Marketplace Order & Auto-Reply Assistant v1.0
+    FB Marketplace Order & Auto-Reply Assistant v2.1 (Multivendor)
   </div>
 
   <script src="popup.js"></script>

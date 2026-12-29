@@ -61,13 +61,13 @@ export class AutoReplyService {
         return true;
     }
 
-    async findMatchingRule(pageId: string, text: string) {
+    async findMatchingRule(pageId: string, text: string, storeId?: string | null) {
         const normalizedText = text.trim().toLowerCase();
 
         // Check if page belongs to facebook_marketplace platform to fallback to 'facebook_marketplace' page rules
         let targetPageIds = [pageId];
         try {
-            const page = await supabaseService.getPageByFacebookId(pageId);
+            const page = await supabaseService.getPageByFacebookId(pageId, storeId);
             if (page && page.platform === 'facebook_marketplace' && pageId !== 'facebook_marketplace') {
                 targetPageIds.push('facebook_marketplace');
             }
@@ -76,13 +76,15 @@ export class AutoReplyService {
         }
 
         // 1. Check for active exact matches first (strict string equality)
-        const { data: exactMatches } = await supabaseService.getSupabaseClient()
+        let exactQuery = supabaseService.getSupabaseClient()
             .from('auto_reply_rules')
             .select('*')
             .in('page_id', targetPageIds)
             .eq('trigger_type', 'exact')
             .eq('is_active', true)
             .ilike('trigger_text', text.trim());
+        if (storeId) exactQuery = exactQuery.eq('store_id', storeId);
+        const { data: exactMatches } = await exactQuery;
 
         if (exactMatches && exactMatches.length > 0) {
             // Prioritize specific profile rules over general marketplace rules
@@ -92,12 +94,14 @@ export class AutoReplyService {
         }
 
         // 2. Check for active keyword matches (message contains keyword)
-        const { data: keywordRules } = await supabaseService.getSupabaseClient()
+        let keywordQuery = supabaseService.getSupabaseClient()
             .from('auto_reply_rules')
             .select('*')
             .in('page_id', targetPageIds)
             .eq('trigger_type', 'keyword')
             .eq('is_active', true);
+        if (storeId) keywordQuery = keywordQuery.eq('store_id', storeId);
+        const { data: keywordRules } = await keywordQuery;
 
         if (keywordRules && keywordRules.length > 0) {
             // Sort to prioritize specific profile rules over general marketplace rules
