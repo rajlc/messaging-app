@@ -152,6 +152,28 @@ function getProfileEntry(product: ProductItem, profileName?: string): { title: s
     return { title: '', price: 0, final_description: '' };
 }
 
+interface BulkQueueJob {
+    id: string;
+    status: 'running' | 'waiting_manual' | 'cooldown' | 'completed' | 'cancelled' | 'error';
+    publishMode: 'manual' | 'auto';
+    runBackground: boolean;
+    profileName: string;
+    totalListings: number;
+    batchSize: number;
+    totalBatches: number;
+    currentBatch: number;
+    currentBatchSize: number;
+    currentBatchDone: number;
+    currentBatchTitles: string[];
+    completedCount: number;
+    completedProductIds: string[];
+    failedItems: { productId: string | null; title: string; reason: string }[];
+    message: string;
+    startedAt: number;
+    finishedAt: number | null;
+    isClientChunked?: boolean;
+}
+
 export default function MarketplaceListingView() {
     // Core Data State
     const [profiles, setProfiles] = useState<MarketplaceProfile[]>([]);
@@ -174,8 +196,15 @@ export default function MarketplaceListingView() {
         auto_clean: true
     });
 
-    // Companion Connection Status
+    // Companion Connection Status & Live Auto-Batch Queue State
     const [companionOnline, setCompanionOnline] = useState<boolean | null>(null);
+    const [companionSupportsQueue, setCompanionSupportsQueue] = useState<boolean>(false);
+    const [activeQueueJob, setActiveQueueJob] = useState<BulkQueueJob | null>(null);
+    const markedCompletedIdsRef = useRef<Set<string>>(new Set());
+    const clientChunkCancelRef = useRef<boolean>(false);
+    const clientChunkNextRef = useRef<(() => void) | null>(null);
+    const profilesRef = useRef<MarketplaceProfile[]>(profiles);
+    useEffect(() => { profilesRef.current = profiles; }, [profiles]);
 
     // Filter & Search State
     const [searchQuery, setSearchQuery] = useState('');
@@ -227,17 +256,251 @@ export default function MarketplaceListingView() {
         };
     }, []);
 
+    const markProductsCompletedIncremental = async (productIds: string[], profileName: string) => {
+        if (!profileName || !Array.isArray(productIds) || productIds.length === 0) return;
+        const freshIds = productIds.filter(id => id && !markedCompletedIdsRef.current.has(id));
+        if (freshIds.length === 0) return;
+        freshIds.forEach(id => markedCompletedIdsRef.current.add(id));
+
+        try {
+            const profList = profilesRef.current;
+            await batchUpdateProductStatus(freshIds, profileName, 'completed', profList);
+            const freshSet = new Set(freshIds);
+            setProducts(prev => prev.map(p => {
+                if (!freshSet.has(p.id)) return p;
+                const nextMap = { ...p.status_map };
+                if (profileName === 'all') {
+                    profList.forEach(prof => { nextMap[prof.name] = 'completed'; });
+                } else {
+                    nextMap[profileName] = 'completed';
+                }
+                return { ...p, status_map: nextMap };
+            }));
+            setSelectedProductIds(prev => {
+                const next = new Set(prev);
+                freshIds.forEach(id => next.delete(id));
+                return next;
+            });
+        } catch (err) {
+            console.error('Incremental batch status update failed:', err);
+            freshIds.forEach(id => markedCompletedIdsRef.current.delete(id));
+        }
+    };
+
     const checkCompanion = async () => {
         try {
             const res = await fetch('http://localhost:3000/api/status', { method: 'GET' });
             if (res.ok) {
+                const data = await res.json().catch(() => ({}));
                 setCompanionOnline(true);
+                setCompanionSupportsQueue(!!data?.supportsQueue);
+                if (data?.activeJob) {
+                    setActiveQueueJob(data.activeJob);
+                }
             } else {
                 setCompanionOnline(false);
+                setCompanionSupportsQueue(false);
             }
         } catch {
             setCompanionOnline(false);
+            setCompanionSupportsQueue(false);
         }
+    };
+
+    // Poll server-managed Auto-Batch Queue job status live & mark completed items per batch
+    useEffect(() => {
+        if (!activeQueueJob || activeQueueJob.isClientChunked) return;
+        const isLive = ['running', 'waiting_manual', 'cooldown'].includes(activeQueueJob.status);
+        if (!isLive) {
+            if (activeQueueJob.completedProductIds?.length > 0 && activeQueueJob.profileName) {
+                markProductsCompletedIncremental(activeQueueJob.completedProductIds, activeQueueJob.profileName);
+            }
+            return;
+        }
+
+        let cancelled = false;
+        const poll = async () => {
+            try {
+                const res = await fetch(`http://localhost:3000/api/jobs/${encodeURIComponent(activeQueueJob.id)}`);
+                if (!res.ok || cancelled) return;
+                const data = await res.json().catch(() => null);
+                if (!data?.job || cancelled) return;
+                const job: BulkQueueJob = data.job;
+                setActiveQueueJob(job);
+                if (job.completedProductIds?.length > 0 && job.profileName) {
+                    await markProductsCompletedIncremental(job.completedProductIds, job.profileName);
+                }
+            } catch {
+                // Keep trying until helper responds
+            }
+        };
+
+        const timer = setInterval(poll, 1800);
+        return () => {
+            cancelled = true;
+            clearInterval(timer);
+        };
+    }, [activeQueueJob?.id, activeQueueJob?.status, activeQueueJob?.isClientChunked]);
+
+    const handleQueueNextBatch = async () => {
+        if (!activeQueueJob) return;
+        if (activeQueueJob.isClientChunked) {
+            clientChunkNextRef.current?.();
+            return;
+        }
+        try {
+            const res = await fetch(`http://localhost:3000/api/jobs/${encodeURIComponent(activeQueueJob.id)}/next`, { method: 'POST' });
+            if (res.ok) {
+                const data = await res.json().catch(() => null);
+                if (data?.job) setActiveQueueJob(data.job);
+            }
+        } catch (err) {
+            console.error('Failed to trigger next batch:', err);
+        }
+    };
+
+    const handleQueueCancel = async () => {
+        if (!activeQueueJob) return;
+        if (activeQueueJob.isClientChunked) {
+            clientChunkCancelRef.current = true;
+            clientChunkNextRef.current?.();
+            setActiveQueueJob(prev => prev ? {
+                ...prev,
+                status: 'cancelled',
+                finishedAt: Date.now(),
+                message: `Queue stopped after ${prev.completedCount}/${prev.totalListings} product(s).`
+            } : null);
+            return;
+        }
+        try {
+            const res = await fetch(`http://localhost:3000/api/jobs/${encodeURIComponent(activeQueueJob.id)}/cancel`, { method: 'POST' });
+            if (res.ok) {
+                const data = await res.json().catch(() => null);
+                if (data?.job) setActiveQueueJob(data.job);
+            }
+        } catch (err) {
+            console.error('Failed to cancel queue:', err);
+        }
+    };
+
+    // Fallback chunk-by-chunk runner ONLY if the local helper is running an older server.js without supportsQueue
+    const startLegacyClientChunkedQueue = async (
+        mappedListings: any[],
+        batchSize: number,
+        publishMode: 'manual' | 'auto',
+        runBackground: boolean,
+        profileName: string
+    ) => {
+        markedCompletedIdsRef.current = new Set();
+        clientChunkCancelRef.current = false;
+        const totalBatches = Math.ceil(mappedListings.length / batchSize);
+        const completedIds: string[] = [];
+        const failedItems: { productId: string | null; title: string; reason: string }[] = [];
+        const jobId = `client_job_${Date.now()}`;
+        const startedAt = Date.now();
+
+        setActiveQueueJob({
+            id: jobId,
+            status: 'running',
+            publishMode,
+            runBackground,
+            profileName,
+            totalListings: mappedListings.length,
+            batchSize,
+            totalBatches,
+            currentBatch: 1,
+            currentBatchSize: Math.min(batchSize, mappedListings.length),
+            currentBatchDone: 0,
+            currentBatchTitles: mappedListings.slice(0, batchSize).map(l => l.title),
+            completedCount: 0,
+            completedProductIds: [],
+            failedItems: [],
+            message: `Starting Batch 1/${totalBatches}...`,
+            startedAt,
+            finishedAt: null,
+            isClientChunked: true,
+        });
+
+        for (let b = 0; b < totalBatches; b++) {
+            if (clientChunkCancelRef.current) break;
+            const chunk = mappedListings.slice(b * batchSize, (b + 1) * batchSize);
+            const hasMore = b < totalBatches - 1;
+
+            setActiveQueueJob(prev => prev ? {
+                ...prev,
+                status: 'running',
+                currentBatch: b + 1,
+                currentBatchSize: chunk.length,
+                currentBatchDone: 0,
+                currentBatchTitles: chunk.map(l => l.title),
+                message: `Batch ${b + 1}/${totalBatches}: Running ${chunk.length} tab(s)...`
+            } : null);
+
+            try {
+                const res = await fetch('http://localhost:3000/api/launch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        listings: chunk,
+                        publishMode,
+                        runBackground,
+                        imageFolder: imageFolderSetting.folder_path,
+                        autoClean: imageFolderSetting.auto_clean
+                    })
+                });
+                if (!res.ok) {
+                    const errData = await res.json().catch(() => ({}));
+                    throw new Error(errData.error || 'Helper request failed');
+                }
+
+                const chunkIds = chunk.map(c => c.productId).filter(Boolean);
+                completedIds.push(...chunkIds);
+                await markProductsCompletedIncremental(chunkIds, profileName);
+
+                setActiveQueueJob(prev => prev ? {
+                    ...prev,
+                    currentBatchDone: chunk.length,
+                    completedCount: completedIds.length,
+                    completedProductIds: [...completedIds],
+                } : null);
+
+                if (hasMore && !clientChunkCancelRef.current) {
+                    if (publishMode === 'manual') {
+                        setActiveQueueJob(prev => prev ? {
+                            ...prev,
+                            status: 'waiting_manual',
+                            message: `Batch ${b + 1}/${totalBatches} opened. Publish your tabs, then click "Launch Next Batch" (update server.js for auto-advance).`
+                        } : null);
+                        await new Promise<void>(resolve => {
+                            clientChunkNextRef.current = () => {
+                                clientChunkNextRef.current = null;
+                                resolve();
+                            };
+                        });
+                    } else {
+                        setActiveQueueJob(prev => prev ? {
+                            ...prev,
+                            status: 'cooldown',
+                            message: `Batch ${b + 1}/${totalBatches} complete! Launching Batch ${b + 2}/${totalBatches} in 3s...`
+                        } : null);
+                        await new Promise(r => setTimeout(r, 3000));
+                    }
+                }
+            } catch (err: any) {
+                chunk.forEach(c => failedItems.push({ productId: c.productId || null, title: c.title, reason: err?.message || 'Batch failed' }));
+                setActiveQueueJob(prev => prev ? { ...prev, failedItems: [...failedItems] } : null);
+                break;
+            }
+        }
+
+        setActiveQueueJob(prev => prev ? {
+            ...prev,
+            status: clientChunkCancelRef.current ? 'cancelled' : (failedItems.length && completedIds.length === 0 ? 'error' : 'completed'),
+            finishedAt: Date.now(),
+            message: clientChunkCancelRef.current
+                ? `Queue stopped after ${completedIds.length}/${mappedListings.length} product(s).`
+                : `All done! Processed ${completedIds.length}/${mappedListings.length} product(s) across ${totalBatches} batch(es).`
+        } : null);
     };
 
     const loadAllData = async (opts?: { silent?: boolean }) => {
@@ -611,6 +874,129 @@ export default function MarketplaceListingView() {
                         </button>
                     </div>
                 )}
+
+                {/* ─── 1c. LIVE AUTO-BATCH QUEUE PROGRESS BANNER ─── */}
+                {activeQueueJob && (() => {
+                    const isRunning = ['running', 'waiting_manual', 'cooldown'].includes(activeQueueJob.status);
+                    const pct = activeQueueJob.totalListings > 0
+                        ? Math.min(100, Math.round((activeQueueJob.completedCount / activeQueueJob.totalListings) * 100))
+                        : 0;
+                    const tone =
+                        activeQueueJob.status === 'completed'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/70'
+                            : activeQueueJob.status === 'error'
+                            ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800/70'
+                            : activeQueueJob.status === 'cancelled'
+                            ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70'
+                            : 'bg-indigo-50/90 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800/70';
+                    return (
+                        <div className={`rounded-2xl border px-4 py-3.5 shadow-xs space-y-2.5 ${tone}`}>
+                            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+                                <div className="flex items-start sm:items-center gap-3 min-w-0">
+                                    <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 text-white shadow-sm ${
+                                        activeQueueJob.status === 'completed' ? 'bg-emerald-600'
+                                        : activeQueueJob.status === 'error' ? 'bg-red-600'
+                                        : activeQueueJob.status === 'cancelled' ? 'bg-amber-600'
+                                        : 'bg-indigo-600'
+                                    }`}>
+                                        {isRunning ? <RefreshCw size={16} className="animate-spin" />
+                                            : activeQueueJob.status === 'completed' ? <CheckCircle2 size={17} />
+                                            : <AlertCircle size={17} />}
+                                    </div>
+                                    <div className="min-w-0">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                            <span className="text-xs font-extrabold text-slate-800 dark:text-slate-100">
+                                                Bulk Listing Auto-Queue
+                                            </span>
+                                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/80 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-700">
+                                                Batch {activeQueueJob.currentBatch} / {activeQueueJob.totalBatches} ({activeQueueJob.batchSize} tabs)
+                                            </span>
+                                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100/90 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300">
+                                                {activeQueueJob.completedCount} / {activeQueueJob.totalListings} Completed ({pct}%)
+                                            </span>
+                                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                                {activeQueueJob.publishMode === 'auto' ? 'Auto Publish' : 'Manual Review'}
+                                            </span>
+                                            {activeQueueJob.failedItems?.length > 0 && (
+                                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-100 dark:bg-red-900/50 text-red-700 dark:text-red-300">
+                                                    {activeQueueJob.failedItems.length} Failed
+                                                </span>
+                                            )}
+                                        </div>
+                                        <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-snug">
+                                            {activeQueueJob.message}
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                    {activeQueueJob.status === 'waiting_manual' && activeQueueJob.currentBatch < activeQueueJob.totalBatches && (
+                                        <button
+                                            type="button"
+                                            onClick={handleQueueNextBatch}
+                                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white border-none cursor-pointer shadow-sm active:scale-95 transition-all"
+                                        >
+                                            <Play size={12} className="fill-white" /> Launch Next Batch Now
+                                        </button>
+                                    )}
+                                    {isRunning ? (
+                                        <button
+                                            type="button"
+                                            onClick={handleQueueCancel}
+                                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-700 text-white border-none cursor-pointer shadow-sm active:scale-95 transition-all"
+                                        >
+                                            <Square size={11} className="fill-white" /> Stop Queue
+                                        </button>
+                                    ) : (
+                                        <button
+                                            type="button"
+                                            onClick={() => setActiveQueueJob(null)}
+                                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 bg-white/80 dark:bg-slate-800 hover:bg-white border border-slate-200 dark:border-slate-700 cursor-pointer"
+                                        >
+                                            <X size={13} /> Dismiss
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+
+                            {/* Progress Bar */}
+                            <div className="w-full h-2 rounded-full bg-white/80 dark:bg-slate-800 overflow-hidden border border-slate-200/70 dark:border-slate-700">
+                                <div
+                                    className={`h-full rounded-full transition-all duration-500 ${
+                                        activeQueueJob.status === 'error' ? 'bg-red-500'
+                                        : activeQueueJob.status === 'cancelled' ? 'bg-amber-500'
+                                        : 'bg-gradient-to-r from-indigo-500 to-emerald-500'
+                                    }`}
+                                    style={{ width: `${Math.max(pct, isRunning ? 4 : pct)}%` }}
+                                />
+                            </div>
+
+                            {/* Current Batch Product Pills */}
+                            {isRunning && activeQueueJob.currentBatchTitles?.length > 0 && (
+                                <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-slate-500 dark:text-slate-400">
+                                    <span className="font-bold text-slate-600 dark:text-slate-300">Current batch:</span>
+                                    {activeQueueJob.currentBatchTitles.map((t, idx) => (
+                                        <span key={idx} className="px-2 py-0.5 rounded-md bg-white/70 dark:bg-slate-800/80 border border-slate-200/70 dark:border-slate-700 max-w-[200px] truncate">
+                                            {t}
+                                        </span>
+                                    ))}
+                                </div>
+                            )}
+
+                            {/* Failed Items Summary if any */}
+                            {activeQueueJob.failedItems?.length > 0 && !isRunning && (
+                                <div className="text-[11px] bg-white/80 dark:bg-slate-900/60 rounded-xl p-2.5 border border-red-200/80 dark:border-red-900/60 space-y-1">
+                                    <div className="font-bold text-red-700 dark:text-red-400">Items needing manual review:</div>
+                                    {activeQueueJob.failedItems.slice(0, 6).map((f, i) => (
+                                        <div key={i} className="text-slate-600 dark:text-slate-300 truncate">
+                                            • <strong>{f.title}</strong>: {f.reason}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    );
+                })()}
 
                 {/* ─── 2. FILTER & SEARCH BAR ─── */}
                 <div className="bg-white dark:bg-slate-800 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs">
@@ -1245,33 +1631,20 @@ export default function MarketplaceListingView() {
                     profiles={realProfiles}
                     imageFolderSetting={imageFolderSetting}
                     companionOnline={companionOnline}
+                    activeQueueJob={activeQueueJob}
                     onOpenProfileSettings={() => {
                         setShowBulkListingModal(false);
                         setSettingsTab('profile');
                         setShowSettingsModal(true);
                     }}
-                    onLaunched={async (targetProfile) => {
-                        // Mark selected products as completed
-                        await batchUpdateProductStatus(
-                            Array.from(selectedProductIds),
-                            targetProfile,
-                            'completed',
-                            profiles
-                        );
-                        setProducts(prev => prev.map(p => {
-                            if (selectedProductIds.has(p.id)) {
-                                const nextMap = { ...p.status_map };
-                                if (targetProfile === 'all') {
-                                    profiles.forEach(prof => { nextMap[prof.name] = 'completed'; });
-                                } else {
-                                    nextMap[targetProfile] = 'completed';
-                                }
-                                return { ...p, status_map: nextMap };
-                            }
-                            return p;
-                        }));
-                        setSelectedProductIds(new Set());
+                    onQueueStarted={(job) => {
+                        markedCompletedIdsRef.current = new Set();
+                        setActiveQueueJob(job);
                         setShowBulkListingModal(false);
+                    }}
+                    onStartLegacyQueue={(mappedListings, batchSize, publishMode, runBackground, profileName) => {
+                        setShowBulkListingModal(false);
+                        startLegacyClientChunkedQueue(mappedListings, batchSize, publishMode, runBackground, profileName);
                     }}
                     onClose={() => setShowBulkListingModal(false)}
                 />
@@ -2928,21 +3301,31 @@ function LaunchBulkListingModal({
     profiles,
     imageFolderSetting,
     companionOnline,
+    activeQueueJob,
     onOpenProfileSettings,
-    onLaunched,
+    onQueueStarted,
+    onStartLegacyQueue,
     onClose
 }: {
     selectedProducts: ProductItem[];
     profiles: MarketplaceProfile[];
     imageFolderSetting: ImageFolderSetting;
     companionOnline: boolean | null;
+    activeQueueJob: BulkQueueJob | null;
     onOpenProfileSettings: () => void;
-    onLaunched: (profileName: string) => Promise<void>;
+    onQueueStarted: (job: BulkQueueJob) => void;
+    onStartLegacyQueue: (
+        mappedListings: any[],
+        batchSize: number,
+        publishMode: 'manual' | 'auto',
+        runBackground: boolean,
+        profileName: string
+    ) => void;
     onClose: () => void;
 }) {
     const validProfiles = useMemo(() => profiles.filter(isRealMarketplaceProfile), [profiles]);
     const [targetProfile, setTargetProfile] = useState(validProfiles[0]?.name || '');
-    const [batchSize, setBatchSize] = useState<number>(3);
+    const [batchSize, setBatchSize] = useState<number>(5);
     const [publishMode, setPublishMode] = useState<'manual' | 'auto'>('manual');
     const [runBackground, setRunBackground] = useState<boolean>(false);
     const [isLaunching, setIsLaunching] = useState(false);
@@ -2956,11 +3339,17 @@ function LaunchBulkListingModal({
         }
     }, [validProfiles, targetProfile]);
 
-    const canLaunch = validProfiles.length > 0 && isRealMarketplaceProfile(targetProfile);
+    const queueAlreadyRunning = !!(activeQueueJob && ['running', 'waiting_manual', 'cooldown'].includes(activeQueueJob.status));
+    const canLaunch = validProfiles.length > 0 && isRealMarketplaceProfile(targetProfile) && !queueAlreadyRunning;
+    const totalBatches = Math.max(1, Math.ceil(selectedProducts.length / batchSize));
 
     const handleLaunch = async () => {
         if (!canLaunch) {
-            setLaunchError('A real Marketplace Profile name (not "Default") is required before launching Bulk Listing.');
+            setLaunchError(
+                queueAlreadyRunning
+                    ? 'A bulk listing queue is already running. Please wait for it to finish or click Stop Queue first.'
+                    : 'A real Marketplace Profile name (not "Default") is required before launching Bulk Listing.'
+            );
             return;
         }
         setIsLaunching(true);
@@ -2969,7 +3358,7 @@ function LaunchBulkListingModal({
         const chosenProfObj = validProfiles.find((p) => p.name === targetProfile);
         const profLastDesc = (chosenProfObj?.last_description || '').trim();
 
-        // Prepare listings mapped to the selected real profile's title, price, and description
+        // Prepare ALL selected listings mapped to the selected real profile's title, price, and description
         const mappedListings = selectedProducts.map((p, idx) => {
             const pData = getProfileEntry(p, targetProfile);
             const title = pData.title || p.description?.slice(0, 30) || 'Untitled Item';
@@ -2997,12 +3386,30 @@ function LaunchBulkListingModal({
         });
 
         try {
-            // Send to local companion running on port 3000
+            // 1. Check whether the local helper supports server-side auto-batch queueing (prevents older server.js opening 50 tabs at once!)
+            let supportsQueue = false;
+            try {
+                const statusRes = await fetch('http://localhost:3000/api/status', { method: 'GET' });
+                if (!statusRes.ok) throw new Error('Helper not reachable');
+                const statusData = await statusRes.json().catch(() => ({}));
+                supportsQueue = !!statusData?.supportsQueue;
+            } catch {
+                throw new Error('Local Automation companion not running on port 3000. Run START_MARKETPLACE_HELPER.bat first.');
+            }
+
+            if (!supportsQueue) {
+                // Safe client-chunked fallback for PCs running an older server.js
+                onStartLegacyQueue(mappedListings, batchSize, publishMode, runBackground, targetProfile);
+                return;
+            }
+
+            // 2. Send ALL selected listings + batchSize to the helper's Auto-Batch Queue engine
             const res = await fetch('http://localhost:3000/api/launch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    listings: mappedListings.slice(0, batchSize),
+                    listings: mappedListings,
+                    batchSize,
                     publishMode,
                     runBackground,
                     imageFolder: imageFolderSetting.folder_path,
@@ -3010,17 +3417,20 @@ function LaunchBulkListingModal({
                 })
             });
 
+            const data = await res.json().catch(() => ({}));
             if (!res.ok) {
-                const errData = await res.json().catch(() => ({}));
-                throw new Error(errData.error || 'Failed to connect to local Marketplace Automation companion.');
+                throw new Error(data.error || 'Failed to start bulk listing queue on local companion.');
             }
 
-            // Successfully dispatched!
-            await onLaunched(targetProfile);
+            if (data.job) {
+                onQueueStarted(data.job);
+            } else {
+                onClose();
+            }
         } catch (err: any) {
             console.error('Launch bulk listing error:', err);
             setLaunchError(
-                err.message || 
+                err.message ||
                 'Local Automation companion not running on port 3000. Open a terminal in "marketplace automation" and run "node server.js".'
             );
             setIsLaunching(false);
@@ -3099,10 +3509,15 @@ function LaunchBulkListingModal({
                         )}
                     </div>
 
-                    {/* Batch Size (Tabs to open) */}
+                    {/* Batch Size (Tabs at a time — auto-queued across all selected products) */}
                     <div className="space-y-1.5">
-                        <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                            Batch Size (Tabs per launch):
+                        <label className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between">
+                            <span>Tabs at a Time (Auto-Queued):</span>
+                            {totalBatches > 1 && (
+                                <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                    {totalBatches} batches × {batchSize} tabs = {selectedProducts.length} items
+                                </span>
+                            )}
                         </label>
                         <div className="grid grid-cols-4 gap-2">
                             {[1, 3, 5, 10].map(size => (
@@ -3120,6 +3535,14 @@ function LaunchBulkListingModal({
                                 </button>
                             ))}
                         </div>
+                        {totalBatches > 1 && (
+                            <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/60 text-[11px] text-emerald-800 dark:text-emerald-200 flex items-start gap-2">
+                                <Layers size={14} className="text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                                <span>
+                                    <strong>Auto-Queue Enabled:</strong> Opens <strong>{batchSize} tab(s)</strong> at a time and automatically continues to the next batch until all <strong>{selectedProducts.length} selected products</strong> finish!
+                                </span>
+                            </div>
+                        )}
                     </div>
 
                     {/* Publishing Mode: Manual Review vs Auto Publish */}
@@ -3182,6 +3605,15 @@ function LaunchBulkListingModal({
                     </div>
                 </div>
 
+                {queueAlreadyRunning && (
+                    <div className="p-3 rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2">
+                        <RefreshCw size={14} className="animate-spin text-indigo-600 shrink-0" />
+                        <span>
+                            A bulk queue is already running (Batch {activeQueueJob?.currentBatch}/{activeQueueJob?.totalBatches}). Close this dialog to view live progress or stop it.
+                        </span>
+                    </div>
+                )}
+
                 <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-700">
                     <button onClick={onClose} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 border-none bg-transparent cursor-pointer">
                         Cancel
@@ -3192,7 +3624,11 @@ function LaunchBulkListingModal({
                         className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 shadow-md shadow-emerald-500/20 active:scale-95 transition-all border-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                         {isLaunching ? <RefreshCw size={14} className="animate-spin" /> : <Play size={14} className="fill-white" />}
-                        {isLaunching ? 'Launching Chrome...' : `Launch Batch (${Math.min(batchSize, selectedProducts.length)})`}
+                        {isLaunching
+                            ? 'Starting Queue...'
+                            : totalBatches > 1
+                            ? `Start Auto Queue (${selectedProducts.length} • ${batchSize}/batch)`
+                            : `Launch Batch (${selectedProducts.length})`}
                     </button>
                 </div>
             </div>
